@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0 — 2026-12-24
 
 - First release under the new name. This is `rasuvaeff/yii3-idempotency` 2.3.3 moved to `rasuvaeff/idempotency`: the middleware never depended on Yii, and the name now says so. The namespace is `Rasuvaeff\Idempotency` (was `Rasuvaeff\Yii3Idempotency`); class names, responses, the storage key and the fingerprint are unchanged. The Yii3 config-plugin wiring (`config/di.php`, `config/params.php`) stays in `rasuvaeff/yii3-idempotency` 3.0, which now requires this package. There are no class aliases, and the package declares a `conflict` with `rasuvaeff/yii3-idempotency` below 3.0. See `UPGRADE.md`. The history up to 2.3.3 stays in the [yii3-idempotency changelog](https://github.com/rasuvaeff/yii3-idempotency/blob/master/CHANGELOG.md).
 - **Breaking: the claim is an object, and the storage hands ownership to the caller.** `IdempotencyStorage::claim()` returns `?IdempotencyClaim` (was `bool`), `store()` takes the claim next to the record and returns `bool` (was `void`), `release()` takes the claim (was the key) and returns `bool`. Before, a storage had to remember "which claim is mine" inside itself, keyed by the idempotency key: when one storage object served two requests under the same key (Swoole, ReactPHP, AMPHP, fibers), the second claim replaced the first one's token, and a handler that outlived its claim deadline could overwrite the claim that had taken the key over. The token now travels in `IdempotencyClaim`, so a storage keeps no per-request state.
