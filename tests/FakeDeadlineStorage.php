@@ -6,6 +6,7 @@ namespace Rasuvaeff\Idempotency\Tests;
 
 use Rasuvaeff\Idempotency\ClaimedDeadlineProvider;
 use Rasuvaeff\Idempotency\ClaimedFingerprintProvider;
+use Rasuvaeff\Idempotency\IdempotencyClaim;
 use Rasuvaeff\Idempotency\IdempotencyFingerprint;
 use Rasuvaeff\Idempotency\IdempotencyKey;
 use Rasuvaeff\Idempotency\IdempotencyRecord;
@@ -32,21 +33,21 @@ final class FakeDeadlineStorage implements IdempotencyStorage, ClaimedFingerprin
     }
 
     #[\Override]
-    public function claim(IdempotencyKey $key, IdempotencyFingerprint $fingerprint): bool
+    public function claim(IdempotencyKey $key, IdempotencyFingerprint $fingerprint): ?IdempotencyClaim
     {
         return $this->delegate->claim($key, $fingerprint);
     }
 
     #[\Override]
-    public function store(IdempotencyRecord $record): void
+    public function store(IdempotencyClaim $claim, IdempotencyRecord $record): bool
     {
-        $this->delegate->store($record);
+        return $this->delegate->store($claim, $record);
     }
 
     #[\Override]
-    public function release(IdempotencyKey $key): void
+    public function release(IdempotencyClaim $claim): bool
     {
-        $this->delegate->release($key);
+        return $this->delegate->release($claim);
     }
 
     #[\Override]

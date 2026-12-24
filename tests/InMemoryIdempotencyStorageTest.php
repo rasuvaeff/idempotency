@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Rasuvaeff\Idempotency\Tests;
 
 use Rasuvaeff\Idempotency\ClaimedFingerprintProvider;
+use Rasuvaeff\Idempotency\IdempotencyClaim;
 use Rasuvaeff\Idempotency\IdempotencyFingerprint;
 use Rasuvaeff\Idempotency\IdempotencyKey;
 use Rasuvaeff\Idempotency\IdempotencyRecord;
@@ -56,67 +57,139 @@ final class InMemoryIdempotencyStorageTest
         Assert::null($this->storage->load(new IdempotencyKey('unknown')));
     }
 
-    public function claimReturnsTrueForNewKey(): void
+    public function claimReturnsAClaimForNewKey(): void
     {
         $key = new IdempotencyKey('key-1');
         $fp = $this->createFingerprint('hash-1');
 
-        Assert::true($this->storage->claim($key, $fp));
+        $claim = $this->storage->claim($key, $fp);
+
+        Assert::instanceOf($claim, IdempotencyClaim::class);
+        Assert::true($claim->key->equals($key));
+        Assert::true($claim->fingerprint->equals($fp));
+        Assert::same(\strlen($claim->token), 32);
     }
 
-    public function claimReturnsFalseForRepeatedClaim(): void
+    public function everyClaimGetsItsOwnToken(): void
+    {
+        $first = $this->claim('key-1');
+        $second = $this->claim('key-2');
+
+        Assert::false($first->token === $second->token);
+    }
+
+    public function claimReturnsNullForRepeatedClaim(): void
     {
         $key = new IdempotencyKey('key-1');
         $fp = $this->createFingerprint('hash-1');
 
         $this->storage->claim($key, $fp);
 
-        Assert::false($this->storage->claim($key, $fp));
+        Assert::null($this->storage->claim($key, $fp));
     }
 
-    public function claimReturnsFalseForDifferentFingerprint(): void
+    public function claimReturnsNullForDifferentFingerprint(): void
     {
         $key = new IdempotencyKey('key-1');
-        $fp1 = $this->createFingerprint('hash-1');
-        $fp2 = $this->createFingerprint('hash-2');
 
-        $this->storage->claim($key, $fp1);
+        $this->storage->claim($key, $this->createFingerprint('hash-1'));
 
-        Assert::false($this->storage->claim($key, $fp2));
+        Assert::null($this->storage->claim($key, $this->createFingerprint('hash-2')));
     }
 
     public function storeAndLoad(): void
     {
-        $key = new IdempotencyKey('key-1');
-        $record = $this->createRecord($key);
+        $claim = $this->claim('key-1');
 
-        $this->storage->store($record);
-        $loaded = $this->storage->load($key);
+        Assert::true($this->storage->store($claim, $this->createRecord($claim->key)));
+
+        $loaded = $this->storage->load($claim->key);
 
         Assert::notNull($loaded);
-        Assert::true($loaded->key->equals($key));
+        Assert::true($loaded->key->equals($claim->key));
     }
 
     public function loadReturnsNullForExpiredRecord(): void
     {
-        $key = new IdempotencyKey('key-1');
-        $record = $this->createRecord($key, ttlSeconds: 60);
+        $claim = $this->claim('key-1');
 
-        $this->storage->store($record);
+        $this->storage->store($claim, $this->createRecord($claim->key, ttlSeconds: 60));
         $this->clock->advance(60);
 
-        Assert::null($this->storage->load($key));
+        Assert::null($this->storage->load($claim->key));
     }
 
     public function releaseAllowsClaimAgain(): void
     {
-        $key = new IdempotencyKey('key-1');
-        $fp = $this->createFingerprint('hash-1');
+        $claim = $this->claim('key-1');
 
-        $this->storage->claim($key, $fp);
-        $this->storage->release($key);
+        Assert::true($this->storage->release($claim));
+        Assert::instanceOf($this->storage->claim($claim->key, $claim->fingerprint), IdempotencyClaim::class);
+    }
 
-        Assert::true($this->storage->claim($key, $fp));
+    public function aSecondReleaseOfTheSameClaimReleasesNothing(): void
+    {
+        $claim = $this->claim('key-1');
+
+        $this->storage->release($claim);
+
+        Assert::false($this->storage->release($claim));
+    }
+
+    public function aLateReleaseLeavesTheNewOwnersClaimInPlace(): void
+    {
+        $stale = $this->claim('key-1');
+        $this->storage->release($stale);
+        $this->claim('key-1');
+
+        Assert::false($this->storage->release($stale));
+        Assert::notNull($this->storage->claimedFingerprint($stale->key));
+    }
+
+    public function aLateStoreLeavesTheNewOwnersClaimInPlace(): void
+    {
+        $stale = $this->claim('key-1');
+        $this->storage->release($stale);
+        $owner = $this->claim('key-1');
+
+        Assert::false($this->storage->store($stale, $this->createRecord($stale->key)));
+        Assert::null($this->storage->load($stale->key));
+        Assert::true($this->storage->store($owner, $this->createRecord($owner->key)));
+    }
+
+    public function aLateStoreDoesNotReplaceTheRecordAlreadyStored(): void
+    {
+        $stale = $this->claim('key-1');
+        $this->storage->release($stale);
+        $owner = $this->claim('key-1');
+        $this->storage->store($owner, $this->createRecord($owner->key, body: 'the owner\'s'));
+
+        Assert::false($this->storage->store($stale, $this->createRecord($stale->key, body: 'the late one')));
+        Assert::same($this->storage->load($stale->key)?->response->body, 'the owner\'s');
+    }
+
+    public function aStoreAfterItsClaimIsGoneLandsOnAFreeKey(): void
+    {
+        $claim = $this->claim('key-1');
+        $this->storage->release($claim);
+
+        Assert::true($this->storage->store($claim, $this->createRecord($claim->key)));
+        Assert::notNull($this->storage->load($claim->key));
+    }
+
+    public function storeRejectsARecordOfAnotherKey(): void
+    {
+        $claim = $this->claim('key-1');
+
+        try {
+            $this->storage->store($claim, $this->createRecord(new IdempotencyKey('key-2')));
+            Assert::fail('Expected InvalidArgumentException');
+        } catch (\InvalidArgumentException $exception) {
+            Assert::same($exception->getMessage(), 'Idempotency record does not belong to the claim');
+        }
+
+        Assert::null($this->storage->load(new IdempotencyKey('key-2')));
+        Assert::notNull($this->storage->claimedFingerprint($claim->key));
     }
 
     public function claimedFingerprintReturnsClaimFingerprint(): void
@@ -139,31 +212,34 @@ final class InMemoryIdempotencyStorageTest
 
     public function claimedFingerprintIsNullAfterRelease(): void
     {
-        $key = new IdempotencyKey('key-1');
+        $claim = $this->claim('key-1');
+        $this->storage->release($claim);
 
-        $this->storage->claim($key, $this->createFingerprint('hash-1'));
-        $this->storage->release($key);
-
-        Assert::null($this->storage->claimedFingerprint($key));
+        Assert::null($this->storage->claimedFingerprint($claim->key));
     }
 
     public function claimedFingerprintIsNullAfterStore(): void
     {
-        $key = new IdempotencyKey('key-1');
+        $claim = $this->claim('key-1');
+        $this->storage->store($claim, $this->createRecord($claim->key));
 
-        $this->storage->claim($key, $this->createFingerprint('hash-1'));
-        $this->storage->store($this->createRecord($key));
-
-        Assert::null($this->storage->claimedFingerprint($key));
+        Assert::null($this->storage->claimedFingerprint($claim->key));
     }
 
-    public function claimReturnsFalseForStoredRecord(): void
+    public function claimReturnsNullForStoredRecord(): void
     {
-        $key = new IdempotencyKey('key-1');
+        $claim = $this->claim('key-1');
+        $this->storage->store($claim, $this->createRecord($claim->key));
 
-        $this->storage->store($this->createRecord($key));
+        Assert::null($this->storage->claim($claim->key, $claim->fingerprint));
+    }
 
-        Assert::false($this->storage->claim($key, $this->createFingerprint('hash-1')));
+    private function claim(string $key): IdempotencyClaim
+    {
+        $claim = $this->storage->claim(new IdempotencyKey($key), $this->createFingerprint('hash'));
+        \assert($claim instanceof IdempotencyClaim);
+
+        return $claim;
     }
 
     private function createFingerprint(string $hash): IdempotencyFingerprint
@@ -174,8 +250,9 @@ final class InMemoryIdempotencyStorageTest
     /**
      * Model-based test: under any interleaving of claim, store and release, the
      * storage tracks a simple per-key model — claim is a mutex (succeeds iff not
-     * already claimed), a stored record stays loadable, and release clears only
-     * the claim, never the record. Keys 0-2 are exercised; an untouched key must
+     * already claimed), a stored record stays loadable, release clears only the
+     * claim, never the record, and a store or release made with a claim that no
+     * longer owns the key changes nothing a competitor holds. Keys 0-2 are exercised; an untouched key must
      * stay empty. This reaches interactions the isolated tests above do not.
      */
     #[Property(runs: 300, timeoutMs: 2000)]
@@ -213,8 +290,14 @@ final class InMemoryIdempotencyStorageTest
         // applies yields an empty sequence rather than GenerationExhausted.
         return ['sequence' => Gen::swarm(Gen::commands($initialModel, [
             Gen::map(Gen::intBetween(0, 2), static fn(int $index): ClaimCommand => new ClaimCommand($index)),
-            Gen::map(Gen::intBetween(0, 2), static fn(int $index): StoreCommand => new StoreCommand($index)),
-            Gen::map(Gen::intBetween(0, 2), static fn(int $index): ReleaseCommand => new ReleaseCommand($index)),
+            Gen::map(
+                Gen::tuple(Gen::intBetween(0, 2), Gen::bool()),
+                static fn(array $draw): StoreCommand => new StoreCommand((int) $draw[0], (bool) $draw[1]),
+            ),
+            Gen::map(
+                Gen::tuple(Gen::intBetween(0, 2), Gen::bool()),
+                static fn(array $draw): ReleaseCommand => new ReleaseCommand((int) $draw[0], (bool) $draw[1]),
+            ),
         ]))];
     }
 
@@ -233,7 +316,10 @@ final class InMemoryIdempotencyStorageTest
         $storage = new InMemoryIdempotencyStorage($clock);
         $key = new IdempotencyKey('key-1');
 
-        $storage->store(IdempotencyRecord::create(
+        $claim = $storage->claim($key, new IdempotencyFingerprint('hash'));
+        \assert($claim instanceof IdempotencyClaim);
+
+        $storage->store($claim, IdempotencyRecord::create(
             key: $key,
             fingerprint: new IdempotencyFingerprint('hash'),
             response: new IdempotencyResponse(200, [], 'body'),
@@ -264,12 +350,12 @@ final class InMemoryIdempotencyStorageTest
         yield 'shortest ttl, elapsed' => [1, 1];
     }
 
-    private function createRecord(IdempotencyKey $key, int $ttlSeconds = 3600): IdempotencyRecord
+    private function createRecord(IdempotencyKey $key, int $ttlSeconds = 3600, string $body = 'body'): IdempotencyRecord
     {
         return IdempotencyRecord::create(
             key: $key,
             fingerprint: $this->createFingerprint('hash'),
-            response: new IdempotencyResponse(200, [], 'body'),
+            response: new IdempotencyResponse(200, [], $body),
             clock: $this->clock,
             ttlSeconds: $ttlSeconds,
         );

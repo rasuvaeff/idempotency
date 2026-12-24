@@ -1,9 +1,9 @@
 ---
-name: rasuvaeff-yii3-idempotency
+name: rasuvaeff-idempotency
 description: >-
-  Prevent duplicate processing of POST/PUT/PATCH requests in Yii3 APIs with
-  rasuvaeff/yii3-idempotency — IdempotencyMiddleware, IdempotencyKey,
-  IdempotencyFingerprint, IdempotencyStorage, IdempotencyPolicy,
+  Prevent duplicate processing of POST/PUT/PATCH requests in PSR-15 applications with
+  rasuvaeff/idempotency — IdempotencyMiddleware, IdempotencyKey,
+  IdempotencyFingerprint, IdempotencyStorage, IdempotencyClaim, IdempotencyPolicy,
   IdempotencyScope, RequestAttributeScopeResolver, FailureClassifier,
   DomainFailureRenderer. Use when writing, reviewing or debugging
   idempotency-key handling, duplicate-request replay, caller/key scoping,
@@ -11,7 +11,7 @@ description: >-
   this package installed.
 ---
 
-# rasuvaeff/yii3-idempotency
+# rasuvaeff/idempotency
 
 PSR-15 idempotency-key middleware: stores the response of the first request
 under its `Idempotency-Key` header and replays it on retries. Namespace
@@ -72,16 +72,21 @@ under its `Idempotency-Key` header and replays it on retries. Namespace
    the response body or in other custom headers are not covered — exclude those
    by name.
 
-5. **Storage claim must be atomic.** `IdempotencyStorage::claim()` is a
-   compare-and-set; the `-db` backend implements it atomically.
+5. **Storage claim must be atomic, and the claim is the receipt.**
+   `IdempotencyStorage::claim()` is a compare-and-set returning an
+   `IdempotencyClaim` (or `null` when the key is taken); hand that same object
+   to `store()` / `release()`. Both answer `false` when the claim no longer owns
+   the key — it was taken over after its deadline — and change nothing. The
+   middleware answers a refused `store()` with 409, never with the handler's
+   own response. A storage keeps no per-request state.
    `InMemoryIdempotencyStorage` is a testing double — never wire it in
    production. `IdempotencyRecord::restore()` is the rehydration path storage
    adapters depend on — do not remove or bypass it.
 
-6. **DI pair: core + backend.** The core package does NOT bind
-   `IdempotencyStorage` — exactly one source binds it: the backend package
-   (e.g. `rasuvaeff/yii3-idempotency-db`) or the application. Binding it in
-   core config causes a `yiisoft/config` `Duplicate key` runtime error.
+6. **No configuration here.** This package ships no DI or params. Yii3 wiring
+   lives in `rasuvaeff/yii3-idempotency` (it binds the middleware, never
+   `IdempotencyStorage`); storages come from `rasuvaeff/idempotency-redis`,
+   `rasuvaeff/yii3-idempotency-db` or the application.
 
 ## Canonical usage
 
@@ -97,13 +102,6 @@ $middleware = new IdempotencyMiddleware(
 );
 ```
 
-With the Yii3 config plugin, tune via `params.php` under
-`'rasuvaeff/yii3-idempotency'` (`headerName`, `policy`, `ttlSeconds`,
-`methods`, `cacheableRedirectStatuses`, `callerAttribute`, `anonymousCaller`, `scope`). `callerAttribute` is
-required — a request-attribute name, or `false` for the shared-keyspace
-opt-out. `scope` accepts `'auto'` (`RequestTargetScopeResolver`), `null` (no
-endpoint dimension) or an explicit scope name.
-
 Keys can also come from the payload instead of a header:
 `new PayloadIdempotencyKeyExtractor('command.orderId')` — unresolvable paths
 throw `MissingKeyException` unless constructed with `required: false`.
@@ -112,4 +110,4 @@ throw `MissingKeyException` unless constructed with `required: false`.
 
 The complete reference — every class, the fingerprint formula, storage
 interface contract and config keys — ships with the package: read
-`vendor/rasuvaeff/yii3-idempotency/llms.txt` before guessing a method name.
+`vendor/rasuvaeff/idempotency/llms.txt` before guessing a method name.

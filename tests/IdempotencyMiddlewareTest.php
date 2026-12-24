@@ -10,12 +10,14 @@ use Nyholm\Psr7\ServerRequest;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Server\MiddlewareInterface;
 use Psr\Http\Server\RequestHandlerInterface;
+use Rasuvaeff\Idempotency\ClaimedDeadlineProvider;
 use Rasuvaeff\Idempotency\ClaimedFingerprintProvider;
 use Rasuvaeff\Idempotency\CompositeScopeResolver;
 use Rasuvaeff\Idempotency\DefaultFailureClassifier;
 use Rasuvaeff\Idempotency\FailureClassifier;
 use Rasuvaeff\Idempotency\FailureKind;
 use Rasuvaeff\Idempotency\HeaderIdempotencyKeyExtractor;
+use Rasuvaeff\Idempotency\IdempotencyClaim;
 use Rasuvaeff\Idempotency\IdempotencyFingerprint;
 use Rasuvaeff\Idempotency\IdempotencyKey;
 use Rasuvaeff\Idempotency\IdempotencyMiddleware;
@@ -1097,7 +1099,7 @@ final class IdempotencyMiddlewareTest
         // defaults (false / null) are exactly a storage that took the claim
         // elsewhere and cannot tell which payload holds it.
         $storage = Understudy::for(IdempotencyStorage::class, ClaimedFingerprintProvider::class);
-        when(fn() => $storage->claim(Arg::any(), Arg::any()))->returns(false);
+        when(fn() => $storage->claim(Arg::any(), Arg::any()))->returns(null);
 
         $middleware = new IdempotencyMiddleware(
             keyExtractor: $this->extractor,
@@ -1391,7 +1393,7 @@ final class IdempotencyMiddlewareTest
     public function storageFailureWhileCachingADomainFailureReleasesTheClaim(): void
     {
         $storage = Understudy::delegate(IdempotencyStorage::class, new InMemoryIdempotencyStorage($this->clock));
-        when(fn() => $storage->store(Arg::any()))->throws(new \RuntimeException('storage is down'));
+        when(fn() => $storage->store(Arg::any(), Arg::any()))->throws(new \RuntimeException('storage is down'));
         $middleware = new IdempotencyMiddleware(
             keyExtractor: $this->extractor,
             storage: $storage,
@@ -1409,7 +1411,10 @@ final class IdempotencyMiddlewareTest
             Assert::same($exception->getMessage(), 'declined');
         }
 
-        Assert::true($storage->claim($this->storageKey('key-1'), new IdempotencyFingerprint('any')));
+        Assert::instanceOf(
+            $storage->claim($this->storageKey('key-1'), new IdempotencyFingerprint('any')),
+            IdempotencyClaim::class,
+        );
     }
 
     public function aStorageFailureAfterASuccessfulHandlerKeepsTheClaimAndAnswers(): void
@@ -1417,7 +1422,7 @@ final class IdempotencyMiddlewareTest
         // the handler's side effects are committed: freeing the key would let
         // the client's retry run it a second time (#46)
         $storage = Understudy::delegate(IdempotencyStorage::class, new InMemoryIdempotencyStorage($this->clock));
-        when(fn() => $storage->store(Arg::any()))->throws(new \RuntimeException('storage is down'));
+        when(fn() => $storage->store(Arg::any(), Arg::any()))->throws(new \RuntimeException('storage is down'));
         $middleware = $this->middlewareOver($storage);
         $handler = new FakeHandler();
 
@@ -1428,7 +1433,7 @@ final class IdempotencyMiddlewareTest
         Assert::same($response->getHeaderLine('Idempotency-Replay'), 'false');
         Assert::same($retry->getStatusCode(), 409);
         Assert::same($handler->getCallCount(), 1);
-        verify(fn() => $storage->store(Arg::any()), times: 2);
+        verify(fn() => $storage->store(Arg::any(), Arg::any()), times: 2);
         verify(fn() => $storage->release(Arg::any()), times: 0);
     }
 
@@ -1453,19 +1458,22 @@ final class IdempotencyMiddlewareTest
         }
 
         verify(fn() => $storage->release(Arg::any()), times: 1);
-        verify(fn() => $storage->store(Arg::any()), never: true);
+        verify(fn() => $storage->store(Arg::any(), Arg::any()), never: true);
     }
 
     public function aOneShotStorageFailureAfterASuccessfulHandlerIsStoredOnTheSecondTry(): void
     {
         $inner = new InMemoryIdempotencyStorage($this->clock);
         $storage = Understudy::delegate(IdempotencyStorage::class, $inner);
-        when(fn() => $storage->store(Arg::any()))
+        when(fn() => $storage->store(Arg::any(), Arg::any()))
             ->throws(new \RuntimeException('deadlock'))
-            ->then()->answers(static function (Invocation $call) use ($inner): void {
+            ->then()->answers(static function (Invocation $call) use ($inner): bool {
+                /** @var IdempotencyClaim $claim */
+                $claim = $call->args[0];
                 /** @var IdempotencyRecord $record */
-                $record = $call->args[0];
-                $inner->store($record);
+                $record = $call->args[1];
+
+                return $inner->store($claim, $record);
             });
         $middleware = $this->middlewareOver($storage);
         $handler = new FakeHandler();
@@ -1476,7 +1484,81 @@ final class IdempotencyMiddlewareTest
         Assert::same($replay->getStatusCode(), 200);
         Assert::same($replay->getHeaderLine('Idempotency-Replay'), 'true');
         Assert::same($handler->getCallCount(), 1);
-        verify(fn() => $storage->store(Arg::any()), times: 2);
+        verify(fn() => $storage->store(Arg::any(), Arg::any()), times: 2);
+    }
+
+    public function aRefusedStoreAnswersInProgressInsteadOfTheHandlersResponse(): void
+    {
+        // the claim outlived its deadline and the key was taken over: the
+        // record under it is somebody else's, so this request's own response
+        // must not go out as a second result for the same key
+        $storage = Understudy::delegate(IdempotencyStorage::class, new InMemoryIdempotencyStorage($this->clock));
+        when(fn() => $storage->store(Arg::any(), Arg::any()))->returns(false);
+        $handler = new FakeHandler();
+
+        $response = $this->middlewareOver($storage)->process($this->keyedRequest(), $handler);
+
+        Assert::same($response->getStatusCode(), 409);
+        Assert::string((string) $response->getBody())->contains('currently being processed');
+        Assert::false($response->hasHeader('Idempotency-Replay'));
+        Assert::false($response->hasHeader('Retry-After'));
+        Assert::same($handler->getCallCount(), 1);
+        verify(fn() => $storage->store(Arg::any(), Arg::any()), times: 1);
+        verify(fn() => $storage->release(Arg::any()), never: true);
+    }
+
+    public function aRefusedStoreCarriesTheNewOwnersDeadline(): void
+    {
+        $storage = Understudy::for(IdempotencyStorage::class, ClaimedDeadlineProvider::class);
+        when(fn() => $storage->claim(Arg::any(), Arg::any()))->returns(
+            new IdempotencyClaim($this->storageKey('key-1'), new IdempotencyFingerprint('any'), 'token'),
+        );
+        when(fn() => $storage->store(Arg::any(), Arg::any()))->returns(false);
+        when(fn() => $storage->claimedDeadline(Arg::any()))->returns($this->clock->now()->modify('+42 seconds'));
+
+        $response = $this->middlewareOver($storage)->process($this->keyedRequest(), new FakeHandler());
+
+        Assert::same($response->getStatusCode(), 409);
+        Assert::same($response->getHeaderLine('Retry-After'), '42');
+    }
+
+    public function aRefusedStoreOfADomainFailureAnswersInProgress(): void
+    {
+        $storage = Understudy::delegate(IdempotencyStorage::class, new InMemoryIdempotencyStorage($this->clock));
+        when(fn() => $storage->store(Arg::any(), Arg::any()))->returns(false);
+        $middleware = new IdempotencyMiddleware(
+            keyExtractor: $this->extractor,
+            storage: $storage,
+            responseFactory: new FakeResponseFactory(),
+            clock: $this->clock,
+            scopeResolver: new SharedKeyspaceScopeResolver(),
+            domainFailureRenderer: new FakeDomainFailureRenderer(),
+        );
+
+        $response = $middleware->process(
+            $this->keyedRequest(),
+            new FakeHandler(throwable: new FakeDomainException('declined')),
+        );
+
+        Assert::same($response->getStatusCode(), 409);
+        verify(fn() => $storage->release(Arg::any()), never: true);
+    }
+
+    public function aRefusalOnTheSecondTryIsReadAsTheFirstWriteHavingLanded(): void
+    {
+        // the first try threw after the write went through: the retry finds
+        // a record under the key and is refused, yet that record is this
+        // request's own
+        $storage = Understudy::delegate(IdempotencyStorage::class, new InMemoryIdempotencyStorage($this->clock));
+        when(fn() => $storage->store(Arg::any(), Arg::any()))
+            ->throws(new \RuntimeException('connection lost'))
+            ->then()->returns(false);
+
+        $response = $this->middlewareOver($storage)->process($this->keyedRequest(), new FakeHandler());
+
+        Assert::same($response->getStatusCode(), 200);
+        Assert::same($response->getHeaderLine('Idempotency-Replay'), 'false');
+        verify(fn() => $storage->store(Arg::any(), Arg::any()), times: 2);
     }
 
     public function failingReleaseDoesNotReplaceTheHandlerFailure(): void

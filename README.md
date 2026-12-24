@@ -1,15 +1,15 @@
-# rasuvaeff/yii3-idempotency
+# rasuvaeff/idempotency
 
-[![Stable Version](https://img.shields.io/packagist/v/rasuvaeff/yii3-idempotency.svg?label=stable)](https://packagist.org/packages/rasuvaeff/yii3-idempotency)
-[![Total Downloads](https://img.shields.io/packagist/dt/rasuvaeff/yii3-idempotency.svg)](https://packagist.org/packages/rasuvaeff/yii3-idempotency)
-[![Build](https://img.shields.io/github/actions/workflow/status/rasuvaeff/yii3-idempotency/build.yml?branch=master)](https://github.com/rasuvaeff/yii3-idempotency/actions)
+[![Stable Version](https://img.shields.io/packagist/v/rasuvaeff/idempotency.svg?label=stable)](https://packagist.org/packages/rasuvaeff/idempotency)
+[![Total Downloads](https://img.shields.io/packagist/dt/rasuvaeff/idempotency.svg)](https://packagist.org/packages/rasuvaeff/idempotency)
+[![Build](https://img.shields.io/github/actions/workflow/status/rasuvaeff/idempotency/build.yml?branch=master)](https://github.com/rasuvaeff/idempotency/actions)
 [![Static analysis](https://img.shields.io/badge/psalm-level-1-blue)](https://psalm.dev)
-[![Coverage](https://img.shields.io/badge/coverage-100%25-brightgreen)](https://github.com/rasuvaeff/yii3-idempotency)
-[![PHP](https://img.shields.io/packagist/dependency-v/rasuvaeff/yii3-idempotency/php)](https://packagist.org/packages/rasuvaeff/yii3-idempotency)
-[![License](https://img.shields.io/packagist/l/rasuvaeff/yii3-idempotency.svg)](https://github.com/rasuvaeff/yii3-idempotency/blob/master/LICENSE.md)
+[![Coverage](https://img.shields.io/badge/coverage-100%25-brightgreen)](https://github.com/rasuvaeff/idempotency)
+[![PHP](https://img.shields.io/packagist/dependency-v/rasuvaeff/idempotency/php)](https://packagist.org/packages/rasuvaeff/idempotency)
+[![License](https://img.shields.io/packagist/l/rasuvaeff/idempotency.svg)](https://github.com/rasuvaeff/idempotency/blob/master/LICENSE.md)
 [Русская версия](README.ru.md)
 
-Idempotency key middleware for Yii3 APIs. Prevents duplicate processing of POST/PUT/PATCH requests.
+Idempotency key middleware for PSR-15 applications, with no framework dependency. Prevents duplicate processing of POST/PUT/PATCH requests.
 
 > Using an AI coding assistant? [llms.txt](llms.txt) contains a compact API reference you can feed to the LLM.
 > Projects using the [llm/skills](https://github.com/roxblnfk/skills) Composer plugin also get this package's agent skill synced into `.agents/skills/` automatically on install.
@@ -24,7 +24,7 @@ Idempotency key middleware for Yii3 APIs. Prevents duplicate processing of POST/
 ## Installation
 
 ```bash
-composer require rasuvaeff/yii3-idempotency
+composer require rasuvaeff/idempotency
 ```
 
 ## Usage
@@ -64,6 +64,7 @@ $middleware = new IdempotencyMiddleware(
 | Non-2xx handler response (3xx/4xx/5xx) | Response NOT stored — claim released, client may retry with the same key. Exception: 3xx statuses listed in `cacheableRedirectStatuses` are stored and replayed like a success |
 | Handler throws, no `DomainFailureRenderer` | Claim released, throwable rethrown — retry re-runs the handler |
 | Handler succeeded, but `store()` throws | `store()` is tried once more; if it fails again, the handler's response is still returned and the claim is **kept** — the side effects are committed, so freeing the key would run them twice on retry. A duplicate gets 409 until the storage's claim deadline passes, after which the key is processed as new — the same window a crashed worker leaves. The storage failure is not reported; a storage that stays down fails the next request in `load()`/`claim()` |
+| Handler finished after its claim was taken over — the storage refuses the write (`store()` returns `false`) | 409 Conflict instead of the handler's own response. The claim outlived the storage's deadline, another request owns the key, and the record under it is that request's; a retry replays it, so a key never answers with two different results |
 | Handler throws a domain failure, renderer configured | Rendered response stored and replayed like a success (see below) |
 | Non-configured method (e.g. `GET`, `DELETE`) | Passes through untouched — idempotency applies only to `methods` (default POST/PUT/PATCH) |
 | Expired record | Request processed as new |
@@ -244,34 +245,36 @@ resolves to nothing (missing, `null`, or not a string/int) throws
 `MissingKeyException`; pass `required: false` to resolve to `null` instead and
 let the middleware policy decide.
 
-### Configuration
+### Storages and framework wiring
+
+| Package | What it gives |
+|---|---|
+| `rasuvaeff/idempotency-redis` | `RedisIdempotencyStorage` over `ext-redis` or `predis/predis` |
+| `rasuvaeff/yii3-idempotency-db` | `DbIdempotencyStorage` over `yiisoft/db` with migrations |
+| `rasuvaeff/yii3-idempotency` | Yii3 config-plugin wiring of the middleware: DI definitions and the `params` keys. The container refuses to build the middleware until `callerAttribute` is set |
+
+### Writing a storage
 
 ```php
-// config/params.php
-return [
-    'rasuvaeff/yii3-idempotency' => [
-        'headerName' => 'Idempotency-Key',
-        'policy' => 'pass_through', // or 'reject'
-        'ttlSeconds' => 3600,
-        'methods' => ['POST', 'PUT', 'PATCH'], // methods idempotency applies to
-        // 3xx statuses cached like a success — for Post/Redirect/Get forms
-        // answering 303. Default [] keeps the strict behaviour: any non-2xx
-        // releases the claim. Only list redirects that mean "done".
-        'cacheableRedirectStatuses' => [],
-        // REQUIRED — the container refuses to build the middleware while this is null.
-        // A request-attribute name: keys are namespaced by the principal found there.
-        // false: every caller shares one keyspace (pre-2.0 behaviour) — see "Caller scoping".
-        'callerAttribute' => 'user',
-        'anonymousCaller' => 'anonymous', // namespace for requests carrying no principal
-        'scope' => 'auto', // 'auto' — per "METHOD /path"; null — one namespace for every endpoint; any other string — explicit scope name
-    ],
-];
+interface IdempotencyStorage
+{
+    public function load(IdempotencyKey $key): ?IdempotencyRecord;
+    public function claim(IdempotencyKey $key, IdempotencyFingerprint $fingerprint): ?IdempotencyClaim;
+    public function store(IdempotencyClaim $claim, IdempotencyRecord $record): bool;
+    public function release(IdempotencyClaim $claim): bool;
+}
 ```
 
-`DomainFailureRenderer` has no default binding — it is an application concern, and
-wiring one in your own `config/common/di/*.php` is what turns domain-failure
-caching on. `FailureClassifier` needs wiring only to override
-`DefaultFailureClassifier`, which the middleware falls back to on its own.
+| Method | Contract |
+|---|---|
+| `load()` | The finished record, or `null`: unknown key, expired record, claim still in flight |
+| `claim()` | Atomic. An `IdempotencyClaim` carrying a token only the storage reads, or `null` when the key is taken |
+| `store()` | Writes where the claim still owns the key, or where the claim is gone and the key is free. `false` and no change when another claim or record holds the key |
+| `release()` | Removes this claim only. `false` when it is no longer there |
+
+The token travels with the request, not inside the storage object: one storage
+instance serves any number of concurrent requests, and a claim taken over after
+its deadline can neither overwrite nor release the new owner's.
 
 ## Public API
 
@@ -283,8 +286,9 @@ caching on. `FailureClassifier` needs wiring only to override
 | `IdempotencyRecord` | Stored record with TTL |
 | `IdempotencyResponse` | Captured response (status, headers, body) |
 | `IdempotencyStorage` | Interface: load, claim, store, release |
+| `IdempotencyClaim` | Receipt of a successful `claim()`: key, fingerprint and the storage's ownership token; handed back to `store()` and `release()` |
 | `ClaimedFingerprintProvider` | Optional storage capability: the fingerprint of an in-flight claim — lets the middleware answer 422 instead of a retryable 409 when a key is reused with a different payload mid-flight |
-| `ClaimedDeadlineProvider` | Optional storage capability: the deadline of an in-flight claim — lets the middleware add `Retry-After` (remaining seconds) to the in-flight 409. `DbIdempotencyStorage` from `rasuvaeff/yii3-idempotency-db` implements it |
+| `ClaimedDeadlineProvider` | Optional storage capability: the deadline of an in-flight claim — lets the middleware add `Retry-After` (remaining seconds) to the in-flight 409. `RedisIdempotencyStorage` (`rasuvaeff/idempotency-redis`) and `DbIdempotencyStorage` (`rasuvaeff/yii3-idempotency-db`) implement it |
 | `IdempotencyKeyExtractor` | Interface for key extraction strategies |
 | `InMemoryIdempotencyStorage` | In-memory implementation (for testing) |
 | `HeaderIdempotencyKeyExtractor` | Extracts key from request header |

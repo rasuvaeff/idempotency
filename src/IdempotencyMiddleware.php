@@ -205,7 +205,9 @@ final readonly class IdempotencyMiddleware implements MiddlewareInterface
             return $this->replayResponse($existing->response);
         }
 
-        if (!$this->storage->claim($key, $fingerprint)) {
+        $claim = $this->storage->claim($key, $fingerprint);
+
+        if (!$claim instanceof IdempotencyClaim) {
             return $this->claimConflictResponse($key, $fingerprint);
         }
 
@@ -215,8 +217,7 @@ final readonly class IdempotencyMiddleware implements MiddlewareInterface
             $response = $handler->handle($request);
         } catch (\Throwable $throwable) {
             return $this->handleThrownFailure(
-                key: $key,
-                fingerprint: $fingerprint,
+                claim: $claim,
                 request: $request,
                 throwable: $throwable,
             );
@@ -234,7 +235,7 @@ final readonly class IdempotencyMiddleware implements MiddlewareInterface
             || \in_array($status, $this->cacheableRedirectStatuses, strict: true);
 
         if (!$isCacheable) {
-            $this->storage->release($key);
+            $this->storage->release($claim);
 
             return $response;
         }
@@ -259,12 +260,14 @@ final readonly class IdempotencyMiddleware implements MiddlewareInterface
                 ttlSeconds: $this->ttlSeconds,
             );
         } catch (\Throwable $throwable) {
-            $this->releaseQuietly($key);
+            $this->releaseQuietly($claim);
 
             throw $throwable;
         }
 
-        $this->storeOrKeepTheClaim($record);
+        if (!$this->storeOrKeepTheClaim($claim, $record)) {
+            return $this->lostClaimResponse($key);
+        }
 
         return $response;
     }
@@ -280,18 +283,26 @@ final readonly class IdempotencyMiddleware implements MiddlewareInterface
      * 409 until the storage's claim TTL ends — the same window a crashed
      * worker leaves — and a storage that stays down shows on the next
      * request's `load()` or `claim()`.
+     *
+     * False only when the storage refused the write on the first try: the
+     * claim outlived its deadline and somebody else owns the key now. A
+     * refusal on the second try is not trusted — the first one threw, and a
+     * write that landed before the failure reads exactly like a key held by
+     * another record.
      */
-    private function storeOrKeepTheClaim(IdempotencyRecord $record): void
+    private function storeOrKeepTheClaim(IdempotencyClaim $claim, IdempotencyRecord $record): bool
     {
         try {
-            $this->storage->store($record);
+            return $this->storage->store($claim, $record);
         } catch (\Throwable) {
             try {
-                $this->storage->store($record);
+                $this->storage->store($claim, $record);
             } catch (\Throwable) {
                 // deliberately swallowed — see above
             }
         }
+
+        return true;
     }
 
     /**
@@ -299,15 +310,13 @@ final readonly class IdempotencyMiddleware implements MiddlewareInterface
      * to return, or a released claim and the original throwable rethrown.
      */
     private function handleThrownFailure(
-        IdempotencyKey $key,
-        IdempotencyFingerprint $fingerprint,
+        IdempotencyClaim $claim,
         ServerRequestInterface $request,
         \Throwable $throwable,
     ): ResponseInterface {
         try {
             $rendered = $this->cacheDomainFailure(
-                key: $key,
-                fingerprint: $fingerprint,
+                claim: $claim,
                 request: $request,
                 throwable: $throwable,
             );
@@ -323,7 +332,7 @@ final readonly class IdempotencyMiddleware implements MiddlewareInterface
             // no renderer is configured at all.
         }
 
-        $this->releaseQuietly($key);
+        $this->releaseQuietly($claim);
 
         throw $throwable;
     }
@@ -335,10 +344,10 @@ final readonly class IdempotencyMiddleware implements MiddlewareInterface
      * see: the claim is stuck either way until its TTL expires, and swapping in
      * a storage error would only hide why the request failed.
      */
-    private function releaseQuietly(IdempotencyKey $key): void
+    private function releaseQuietly(IdempotencyClaim $claim): void
     {
         try {
-            $this->storage->release($key);
+            $this->storage->release($claim);
         } catch (\Throwable) {
             // deliberately swallowed — see above
         }
@@ -349,11 +358,11 @@ final readonly class IdempotencyMiddleware implements MiddlewareInterface
      * a retry under the same key replays it instead of re-running the handler.
      *
      * Returns `null` when the failure stays retryable — no renderer configured,
-     * a non-domain kind, or a renderer that declined it.
+     * a non-domain kind, or a renderer that declined it. A failure the storage
+     * refused to record is answered like any other lost claim.
      */
     private function cacheDomainFailure(
-        IdempotencyKey $key,
-        IdempotencyFingerprint $fingerprint,
+        IdempotencyClaim $claim,
         ServerRequestInterface $request,
         \Throwable $throwable,
     ): ?ResponseInterface {
@@ -375,15 +384,15 @@ final readonly class IdempotencyMiddleware implements MiddlewareInterface
 
         [$captured, $response] = $this->captureResponse($response);
 
-        $this->storage->store(IdempotencyRecord::create(
-            key: $key,
-            fingerprint: $fingerprint,
+        $stored = $this->storage->store($claim, IdempotencyRecord::create(
+            key: $claim->key,
+            fingerprint: $claim->fingerprint,
             response: $captured,
             clock: $this->clock,
             ttlSeconds: $this->ttlSeconds,
         ));
 
-        return $response;
+        return $stored ? $response : $this->lostClaimResponse($claim->key);
     }
 
     /**
@@ -410,6 +419,21 @@ final readonly class IdempotencyMiddleware implements MiddlewareInterface
             }
         }
 
+        return $this->inProgressResponse(retryAfterSeconds: $this->remainingClaimSeconds($key));
+    }
+
+    /**
+     * The answer for a request whose outcome the storage refused to record.
+     *
+     * Its claim outlived the deadline and was taken over, so the key now
+     * belongs to another request and the record under it — present or still
+     * to come — is that request's. Handing out this request's own response
+     * would give two clients two different results under one key. It gets
+     * the in-flight 409 instead: a retry replays the recorded outcome, the
+     * only one the key will ever answer with.
+     */
+    private function lostClaimResponse(IdempotencyKey $key): ResponseInterface
+    {
         return $this->inProgressResponse(retryAfterSeconds: $this->remainingClaimSeconds($key));
     }
 

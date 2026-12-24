@@ -1,15 +1,15 @@
-# rasuvaeff/yii3-idempotency
+# rasuvaeff/idempotency
 
-[![Stable Version](https://img.shields.io/packagist/v/rasuvaeff/yii3-idempotency.svg?label=stable)](https://packagist.org/packages/rasuvaeff/yii3-idempotency)
-[![Total Downloads](https://img.shields.io/packagist/dt/rasuvaeff/yii3-idempotency.svg)](https://packagist.org/packages/rasuvaeff/yii3-idempotency)
-[![Build](https://img.shields.io/github/actions/workflow/status/rasuvaeff/yii3-idempotency/build.yml?branch=master)](https://github.com/rasuvaeff/yii3-idempotency/actions)
+[![Stable Version](https://img.shields.io/packagist/v/rasuvaeff/idempotency.svg?label=stable)](https://packagist.org/packages/rasuvaeff/idempotency)
+[![Total Downloads](https://img.shields.io/packagist/dt/rasuvaeff/idempotency.svg)](https://packagist.org/packages/rasuvaeff/idempotency)
+[![Build](https://img.shields.io/github/actions/workflow/status/rasuvaeff/idempotency/build.yml?branch=master)](https://github.com/rasuvaeff/idempotency/actions)
 [![Static analysis](https://img.shields.io/badge/psalm-level-1-blue)](https://psalm.dev)
-[![Coverage](https://img.shields.io/badge/coverage-100%25-brightgreen)](https://github.com/rasuvaeff/yii3-idempotency)
-[![PHP](https://img.shields.io/packagist/dependency-v/rasuvaeff/yii3-idempotency/php)](https://packagist.org/packages/rasuvaeff/yii3-idempotency)
-[![License](https://img.shields.io/packagist/l/rasuvaeff/yii3-idempotency.svg)](https://github.com/rasuvaeff/yii3-idempotency/blob/master/LICENSE.md)
+[![Coverage](https://img.shields.io/badge/coverage-100%25-brightgreen)](https://github.com/rasuvaeff/idempotency)
+[![PHP](https://img.shields.io/packagist/dependency-v/rasuvaeff/idempotency/php)](https://packagist.org/packages/rasuvaeff/idempotency)
+[![License](https://img.shields.io/packagist/l/rasuvaeff/idempotency.svg)](https://github.com/rasuvaeff/idempotency/blob/master/LICENSE.md)
 [English version](README.md)
 
-Middleware ключа идемпотентности для Yii3 API. Предотвращает повторную обработку POST/PUT/PATCH-запросов.
+Middleware ключа идемпотентности для приложений на PSR-15, без зависимости от фреймворка. Предотвращает повторную обработку POST/PUT/PATCH-запросов.
 
 > Используете AI-ассистента? В [llms.txt](llms.txt) — компактный API-справочник, который можно передать модели.
 > Проекты с Composer-плагином [llm/skills](https://github.com/roxblnfk/skills) дополнительно получают agent-скилл этого пакета в `.agents/skills/` автоматически при установке.
@@ -24,7 +24,7 @@ Middleware ключа идемпотентности для Yii3 API. Предо
 ## Установка
 
 ```bash
-composer require rasuvaeff/yii3-idempotency
+composer require rasuvaeff/idempotency
 ```
 
 ## Использование
@@ -64,6 +64,7 @@ $middleware = new IdempotencyMiddleware(
 | Ответ обработчика не 2xx (3xx/4xx/5xx) | Ответ НЕ сохраняется — захват освобождается, клиент может повторить запрос с тем же ключом. Исключение: 3xx-статусы из `cacheableRedirectStatuses` сохраняются и воспроизводятся как успех |
 | Обработчик бросил исключение, `DomainFailureRenderer` не задан | Захват освобождается, исключение пробрасывается — повтор снова выполняет обработчик |
 | Обработчик отработал успешно, но `store()` бросил исключение | `store()` вызывается ещё раз; если и он падает, клиент всё равно получает ответ обработчика, а захват **остаётся** — побочные эффекты уже зафиксированы, и освобождённый ключ выполнил бы их при повторе второй раз. Дубликат получает 409, пока не истёк срок захвата в хранилище, после чего ключ обрабатывается как новый — то же окно, что оставляет упавший worker. Об ошибке хранилища ответ не сообщает; хранилище, которое продолжает лежать, уронит следующий запрос в `load()`/`claim()` |
+| Обработчик завершился после того, как его захват перехватили: хранилище отвергает запись (`store()` возвращает `false`) | 409 Conflict вместо собственного ответа обработчика. Захват пережил срок хранилища, ключом владеет другой запрос, и запись под ним принадлежит ему; повтор вернёт её, поэтому ключ никогда не отвечает двумя разными результатами |
 | Обработчик бросил доменную ошибку, renderer задан | Отрендеренный ответ сохраняется и воспроизводится как успех (см. ниже) |
 | Не сконфигурированный метод (например `GET`, `DELETE`) | Проходит нетронутым — идемпотентность применяется только к `methods` (по умолчанию POST/PUT/PATCH) |
 | Запись с истёкшим TTL | Запрос обрабатывается как новый |
@@ -247,34 +248,36 @@ $extractor = new PayloadIdempotencyKeyExtractor('command.orderId');
 `MissingKeyException`; передайте `required: false`, чтобы вместо этого получить
 `null` и отдать решение политике middleware.
 
-### Конфигурация
+### Хранилища и подключение к фреймворку
+
+| Пакет | Что даёт |
+|---|---|
+| `rasuvaeff/idempotency-redis` | `RedisIdempotencyStorage` поверх `ext-redis` или `predis/predis` |
+| `rasuvaeff/yii3-idempotency-db` | `DbIdempotencyStorage` поверх `yiisoft/db` с миграциями |
+| `rasuvaeff/yii3-idempotency` | Подключение middleware через config-plugin Yii3: определения DI и ключи `params`. Контейнер отказывается собирать middleware, пока не задан `callerAttribute` |
+
+### Своё хранилище
 
 ```php
-// config/params.php
-return [
-    'rasuvaeff/yii3-idempotency' => [
-        'headerName' => 'Idempotency-Key',
-        'policy' => 'pass_through', // or 'reject'
-        'ttlSeconds' => 3600,
-        'methods' => ['POST', 'PUT', 'PATCH'], // methods idempotency applies to
-        // 3xx-статусы, кэшируемые как успех — для форм Post/Redirect/Get,
-        // отвечающих 303. По умолчанию [] — строгое поведение: любой не-2xx
-        // освобождает захват. Перечисляйте только редиректы, значащие «готово».
-        'cacheableRedirectStatuses' => [],
-        // ОБЯЗАТЕЛЬНО — пока здесь null, контейнер отказывается собирать middleware.
-        // Имя атрибута запроса: ключи скоупятся по принципалу, лежащему в нём.
-        // false: все клиенты в одном пространстве ключей (поведение до 2.0) — см. «Скоуп по клиенту».
-        'callerAttribute' => 'user',
-        'anonymousCaller' => 'anonymous', // пространство имён для запросов без принципала
-        'scope' => 'auto', // 'auto' — по "METHOD /path"; null — одно пространство на все эндпоинты; любая другая строка — явное имя скоупа
-    ],
-];
+interface IdempotencyStorage
+{
+    public function load(IdempotencyKey $key): ?IdempotencyRecord;
+    public function claim(IdempotencyKey $key, IdempotencyFingerprint $fingerprint): ?IdempotencyClaim;
+    public function store(IdempotencyClaim $claim, IdempotencyRecord $record): bool;
+    public function release(IdempotencyClaim $claim): bool;
+}
 ```
 
-У `DomainFailureRenderer` нет биндинга по умолчанию — это зона ответственности
-приложения, и именно его регистрация в вашем `config/common/di/*.php` включает
-кэширование доменных ошибок. `FailureClassifier` регистрируется, только чтобы
-переопределить `DefaultFailureClassifier`, на который middleware откатывается сам.
+| Метод | Контракт |
+|---|---|
+| `load()` | Готовая запись или `null`: неизвестный ключ, истёкшая запись, незавершённый захват |
+| `claim()` | Атомарен. `IdempotencyClaim` с токеном, который читает только хранилище, или `null`, если ключ занят |
+| `store()` | Пишет, пока захват владеет ключом, либо когда захвата уже нет и ключ свободен. `false` без изменений, если ключом владеет другой захват или запись |
+| `release()` | Удаляет только этот захват. `false`, если его уже нет |
+
+Токен передаётся вместе с запросом, а не хранится в объекте хранилища: один
+экземпляр обслуживает любое число одновременных запросов, а захват, перехваченный
+после срока, не может ни перезаписать, ни освободить захват нового владельца.
 
 ## Публичный API
 
@@ -286,8 +289,9 @@ return [
 | `IdempotencyRecord` | Сохраняемая запись с TTL |
 | `IdempotencyResponse` | Захваченный ответ (status, headers, body) |
 | `IdempotencyStorage` | Интерфейс: load, claim, store, release |
+| `IdempotencyClaim` | Квитанция успешного `claim()`: ключ, отпечаток и токен владения хранилища; передаётся обратно в `store()` и `release()` |
 | `ClaimedFingerprintProvider` | Опциональная capability storage: fingerprint захваченного claim — позволяет middleware ответить 422 вместо повторяемого 409, когда ключ переиспользован с другим payload во время обработки |
-| `ClaimedDeadlineProvider` | Опциональная capability storage: deadline захваченного claim — позволяет middleware добавить `Retry-After` (оставшиеся секунды) к in-flight 409. Реализовано в `DbIdempotencyStorage` из `rasuvaeff/yii3-idempotency-db` |
+| `ClaimedDeadlineProvider` | Опциональная capability storage: deadline захваченного claim — позволяет middleware добавить `Retry-After` (оставшиеся секунды) к in-flight 409. Реализовано в `RedisIdempotencyStorage` (`rasuvaeff/idempotency-redis`) и `DbIdempotencyStorage` (`rasuvaeff/yii3-idempotency-db`) |
 | `IdempotencyKeyExtractor` | Интерфейс стратегий извлечения ключа |
 | `InMemoryIdempotencyStorage` | In-memory реализация (для тестов) |
 | `HeaderIdempotencyKeyExtractor` | Извлекает ключ из заголовка запроса |

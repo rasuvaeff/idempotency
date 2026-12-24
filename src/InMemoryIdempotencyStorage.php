@@ -11,10 +11,12 @@ use Psr\Clock\ClockInterface;
  */
 final class InMemoryIdempotencyStorage implements IdempotencyStorage, ClaimedFingerprintProvider
 {
+    private const int TOKEN_BYTES = 16;
+
     /** @var array<string, IdempotencyRecord> */
     private array $records = [];
 
-    /** @var array<string, IdempotencyFingerprint> */
+    /** @var array<string, IdempotencyClaim> */
     private array $claims = [];
 
     public function __construct(
@@ -40,36 +42,65 @@ final class InMemoryIdempotencyStorage implements IdempotencyStorage, ClaimedFin
     }
 
     #[\Override]
-    public function claim(IdempotencyKey $key, IdempotencyFingerprint $fingerprint): bool
+    public function claim(IdempotencyKey $key, IdempotencyFingerprint $fingerprint): ?IdempotencyClaim
     {
         // A stored record blocks the claim the same way the unique primary key
         // does in a persistent adapter: the key is spent until it expires and
         // `load()` cleans it up.
         if (isset($this->claims[$key->value]) || isset($this->records[$key->value])) {
+            return null;
+        }
+
+        return $this->claims[$key->value] = new IdempotencyClaim(
+            key: $key,
+            fingerprint: $fingerprint,
+            token: bin2hex(random_bytes(self::TOKEN_BYTES)),
+        );
+    }
+
+    #[\Override]
+    public function store(IdempotencyClaim $claim, IdempotencyRecord $record): bool
+    {
+        if (!$claim->covers($record)) {
+            throw new \InvalidArgumentException('Idempotency record does not belong to the claim');
+        }
+
+        $key = $claim->key->value;
+        $current = $this->claims[$key] ?? null;
+
+        // Somebody else's claim, or a record with no claim of ours in front of
+        // it: the key is not ours to write.
+        if ($current instanceof IdempotencyClaim ? $current->token !== $claim->token : isset($this->records[$key])) {
             return false;
         }
 
-        $this->claims[$key->value] = $fingerprint;
+        $this->records[$key] = $record;
+        unset($this->claims[$key]);
 
         return true;
     }
 
     #[\Override]
-    public function store(IdempotencyRecord $record): void
-    {
-        $this->records[$record->key->value] = $record;
-        unset($this->claims[$record->key->value]);
-    }
-
-    #[\Override]
     public function claimedFingerprint(IdempotencyKey $key): ?IdempotencyFingerprint
     {
-        return $this->claims[$key->value] ?? null;
+        $claim = $this->claims[$key->value] ?? null;
+
+        return $claim instanceof IdempotencyClaim ? $claim->fingerprint : null;
     }
 
     #[\Override]
-    public function release(IdempotencyKey $key): void
+    public function release(IdempotencyClaim $claim): bool
     {
-        unset($this->claims[$key->value]);
+        $key = $claim->key->value;
+
+        $current = $this->claims[$key] ?? null;
+
+        if (!$current instanceof IdempotencyClaim || $current->token !== $claim->token) {
+            return false;
+        }
+
+        unset($this->claims[$key]);
+
+        return true;
     }
 }

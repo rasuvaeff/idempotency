@@ -1,16 +1,16 @@
-# AGENTS.md — yii3-idempotency
+# AGENTS.md — idempotency
 
 Guidance for AI agents working on this package. Read before changing code.
 
 ## What this is
 
-Idempotency key PSR-15 middleware for Yii3 APIs. Prevents duplicate processing of POST/PUT/PATCH
+Framework-agnostic idempotency key PSR-15 middleware (the former `rasuvaeff/yii3-idempotency` core; the Yii3 wiring stayed in that package). Prevents duplicate processing of POST/PUT/PATCH
 requests by storing and replaying responses. Supports atomic claim, conflict detection (different
 payload, same key), and TTL-based expiration.
 
 Namespace: `Rasuvaeff\Idempotency`.
 Public API: `IdempotencyMiddleware`, `IdempotencyKey`, `IdempotencyFingerprint`, `IdempotencyRecord`,
-`IdempotencyResponse`, `IdempotencyStorage`, `ClaimedFingerprintProvider`, `ClaimedDeadlineProvider`, `InMemoryIdempotencyStorage`,
+`IdempotencyResponse`, `IdempotencyStorage`, `IdempotencyClaim`, `ClaimedFingerprintProvider`, `ClaimedDeadlineProvider`, `InMemoryIdempotencyStorage`,
 `HeaderIdempotencyKeyExtractor`, `PayloadIdempotencyKeyExtractor`,
 `ScopedIdempotencyKeyExtractor`, `IdempotencyScope`, `IdempotencyScopeResolver`,
 `RequestTargetScopeResolver`, `RequestAttributeScopeResolver`,
@@ -27,12 +27,15 @@ Public API: `IdempotencyMiddleware`, `IdempotencyKey`, `IdempotencyFingerprint`,
    purpose: a keyspace shared across clients lets one client replay another
    client's cached response, and the replay path returns the stored response
    without entering the handler — so it never reaches the handler's
-   authorization checks either. Never give `$scopeResolver` a default, never
-   make `callerAttribute` optional in `config/di.php`.
+   authorization checks either. Never give `$scopeResolver` a default; the
+   Yii3 wrapper keeps `callerAttribute` mandatory for the same reason.
    `SharedKeyspaceScopeResolver` is the documented opt-out and must stay an
    explicit, named choice.
-4. **Atomic claim.** Storage MUST support atomic claim. `InMemoryIdempotencyStorage`
-   is a testing double — production uses persistent adapters.
+4. **Atomic claim, ownership in the claim.** Storage MUST support atomic claim, and
+   the ownership token travels in `IdempotencyClaim` — never in the storage object.
+   `store()` and `release()` act only on the claim they are handed and answer `false`
+   when it no longer owns the key. `InMemoryIdempotencyStorage` is a testing double —
+   production uses persistent adapters.
 5. **Preserve the public contract.** Update README **and `README.ru.md`** +
    tests with any API change.
 
@@ -99,7 +102,7 @@ make release-check
 - Thrown failures are cached only when a `DomainFailureRenderer` is configured
   **and** the `FailureClassifier` returns `FailureKind::Domain`. The cached
   outcome is an ordinary `IdempotencyResponse` snapshot — no storage schema
-  change, no new `IdempotencyRecord` field, so `-db` is unaffected. Everything
+  change, no new `IdempotencyRecord` field, so no backend is affected. Everything
   else (`\Error`, `RetryableFailure`, `Bug` overrides, a renderer returning
   `null`) releases the claim and rethrows.
 - **A claim must never outlive a request that failed.** Only what the handler
@@ -118,6 +121,13 @@ make release-check
   the client then retries past the deadline and the duplicate is only
   delayed. A failure while *capturing* the response (reading its body) still
   releases and rethrows, as before #46 — that path was not changed.
+- **A refused `store()` is answered 409, not with the handler's response.** `false`
+  from the first `store()` means the claim outlived its deadline and was taken
+  over; the record under the key is the other request's, and handing out this
+  one's response would give two results for one key. A `false` on the *second*
+  try (after the first threw) is deliberately not trusted: a write that landed
+  before the failure reads the same as a key held by another record. The same
+  rule covers a cached domain failure.
 - Scoping lives in the middleware: `process()` applies
   `$scopeResolver->resolve($request)->apply($key)` before touching storage, so
   the storage key is `sha256(scope . "\0" . key)`. Hashing rather than prefixing
@@ -170,7 +180,7 @@ make release-check
 
 ## When you finish
 
-- Update `README.md` (and `examples/` if usage changed); update `CHANGELOG.md`
+- Update `README.md` **and `README.ru.md`** (and `examples/` if usage changed); update `CHANGELOG.md`
   when releasing.
 - Re-run `composer build`; if the change affects the public API or release
   process, also run `make release-check`. Paste the output.

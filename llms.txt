@@ -1,9 +1,9 @@
-# yii3-idempotency
+# idempotency
 
 ## Install
 
 ```bash
-composer require rasuvaeff/yii3-idempotency
+composer require rasuvaeff/idempotency
 ```
 
 ## Rules
@@ -72,11 +72,23 @@ interface IdempotencyKeyExtractor {
 ```php
 interface IdempotencyStorage {
     public function load(IdempotencyKey $key): ?IdempotencyRecord;
-    public function claim(IdempotencyKey $key, IdempotencyFingerprint $fp): bool;
-    public function store(IdempotencyRecord $record): void;
-    public function release(IdempotencyKey $key): void;
+    public function claim(IdempotencyKey $key, IdempotencyFingerprint $fp): ?IdempotencyClaim;
+    public function store(IdempotencyClaim $claim, IdempotencyRecord $record): bool;
+    public function release(IdempotencyClaim $claim): bool;
 }
 ```
+
+- `claim()` is atomic; `null` means the key is taken (claim in flight or a live record).
+- `IdempotencyClaim` (`key`, `fingerprint`, `token`) is the receipt: the storage issues the
+  token and is the only one to read it. Hand the same object back to `store()` / `release()`.
+- `store()` writes where the claim still owns the key, or where the claim is gone and the key
+  is free. `false` = another claim or record holds the key (the claim was taken over after
+  its deadline); nothing is changed. Throws `InvalidArgumentException` when the record's key
+  or fingerprint is not the claim's (`$claim->covers($record)`).
+- `release()` removes this claim only; `false` when it is no longer there.
+- The middleware answers a refused `store()` with the in-flight 409 instead of the handler's
+  response: the key answers with the recorded outcome only.
+- A storage keeps no per-request state: the token travels in the claim.
 
 ### ClaimedFingerprintProvider (interface)
 
@@ -95,8 +107,8 @@ interface ClaimedFingerprintProvider {
 Optional capability a storage may implement alongside `IdempotencyStorage`.
 On the in-flight 409 the middleware adds `Retry-After: <remaining seconds>`
 from the claim's deadline; a passed deadline or a storage without the
-capability keeps the plain 409. Implemented by `DbIdempotencyStorage`
-(`rasuvaeff/yii3-idempotency-db`).
+capability keeps the plain 409. Implemented by `RedisIdempotencyStorage`
+(`rasuvaeff/idempotency-redis`) and `DbIdempotencyStorage` (`rasuvaeff/yii3-idempotency-db`).
 
 ```php
 interface ClaimedDeadlineProvider {
@@ -228,24 +240,13 @@ $record = IdempotencyRecord::restore($key, $fingerprint, $response, $expiresAt);
 $record->isExpired($clock); // bool
 ```
 
-## Config (Yii3 config-plugin)
+## Storages and framework wiring
 
-```php
-// config/params.php
-return [
-    'rasuvaeff/yii3-idempotency' => [
-        'headerName' => 'Idempotency-Key',
-        'policy' => 'pass_through',
-        'ttlSeconds' => 3600,
-        'methods' => ['POST', 'PUT', 'PATCH'],
-        // REQUIRED — the container throws while this is null.
-        'callerAttribute' => 'user', // attribute name, or false for SharedKeyspaceScopeResolver
-        'anonymousCaller' => 'anonymous',
-        'scope' => 'auto', // 'auto' — RequestTargetScopeResolver; null — no endpoint dimension; any other string — IdempotencyScope
-    ],
-];
-```
+- `rasuvaeff/idempotency-redis` — `RedisIdempotencyStorage` (ext-redis or predis).
+- `rasuvaeff/yii3-idempotency-db` — `DbIdempotencyStorage` over `yiisoft/db`, with migrations.
+- `rasuvaeff/yii3-idempotency` — Yii3 config-plugin wiring (DI + `params` key
+  `rasuvaeff/yii3-idempotency`); the container refuses to build the middleware until
+  `callerAttribute` is set.
 
-`DomainFailureRenderer` has no default DI binding — wiring one in the application is
-what enables domain-failure caching. `FailureClassifier` is optional: the middleware
-falls back to `DefaultFailureClassifier` when it is null.
+This package has no configuration files: construct `IdempotencyMiddleware` yourself.
+`DomainFailureRenderer` is optional — passing one is what enables domain-failure caching.
