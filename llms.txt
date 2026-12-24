@@ -1,0 +1,251 @@
+# yii3-idempotency
+
+## Install
+
+```bash
+composer require rasuvaeff/yii3-idempotency
+```
+
+## Rules
+
+- PSR-15 middleware: implements `MiddlewareInterface`
+- Key format: 1-255 chars, `[A-Za-z0-9._-]+`
+- Fingerprint: `sha256(method + "\n" + path + "\n" + query + "\n" + body)`
+- Replay: same key + same fingerprint => cached response, handler NOT called
+- Payload mismatch: same key + different fingerprint => 422
+- In-flight duplicate: claim already taken => 409 (with `Retry-After` when the storage implements `ClaimedDeadlineProvider`); if the storage implements `ClaimedFingerprintProvider` and the in-flight claim's fingerprint differs => 422
+- Only 2xx handler responses are cached; non-2xx (3xx/4xx incl. retryable 409/423/429, and any 5xx) release the claim and stay retryable. Opt-in exception: 3xx statuses listed in `cacheableRedirectStatuses` (for Post/Redirect/Get forms answering 303) are cached and replayed like a success — a redirect not listed is never pinned to a key
+- Thrown failures: cached ONLY when a `DomainFailureRenderer` is configured AND the `FailureClassifier` returns `FailureKind::Domain`; otherwise the claim is released and the throwable is rethrown
+- Returning a 4xx response and throwing a domain exception are different paths — only the throwing path is classified
+- Caller scoping is MANDATORY: `scopeResolver` is a required constructor argument. Every key is namespaced before it reaches storage — `sha256(scope . "\0" . key)`, a fixed 64 chars. Without it one client can replay another client's cached response, and the replay path never enters the handler (so never its authorization checks)
+- Malformed key from the request => 400, not an unhandled exception. `MissingKeyException` still propagates
+- `Set-Cookie`, `Date` and hop-by-hop response headers are never captured nor replayed
+- Idempotency applies only to configured `methods` (default POST/PUT/PATCH, case-insensitive); other methods pass through untouched
+- Policy: `PassThrough` (skip without key) or `Reject` (400 without key)
+- TTL: records expire after configured seconds
+- Storage: `IdempotencyStorage` interface (claim, load, store)
+
+## API
+
+### IdempotencyKey
+
+```php
+$key = new IdempotencyKey('req-123-abc');
+$key->value; // 'req-123-abc'
+$key->equals($other); // bool
+```
+
+### IdempotencyFingerprint
+
+```php
+$fp = IdempotencyFingerprint::fromRequest($request);
+$fp->hash; // sha256 hex string (64 chars)
+$fp->equals($other); // bool
+```
+
+### IdempotencyPolicy
+
+```php
+enum IdempotencyPolicy {
+    case PassThrough; // no key => pass through
+    case Reject;      // no key => 400
+}
+```
+
+### HeaderIdempotencyKeyExtractor
+
+```php
+$extractor = new HeaderIdempotencyKeyExtractor('Idempotency-Key');
+$key = $extractor->extract($request); // IdempotencyKey or null
+```
+
+### IdempotencyKeyExtractor (interface)
+
+```php
+interface IdempotencyKeyExtractor {
+    public function extract(ServerRequestInterface $request): ?IdempotencyKey;
+}
+```
+
+### IdempotencyStorage (interface)
+
+```php
+interface IdempotencyStorage {
+    public function load(IdempotencyKey $key): ?IdempotencyRecord;
+    public function claim(IdempotencyKey $key, IdempotencyFingerprint $fp): bool;
+    public function store(IdempotencyRecord $record): void;
+    public function release(IdempotencyKey $key): void;
+}
+```
+
+### ClaimedFingerprintProvider (interface)
+
+Optional capability a storage may implement alongside `IdempotencyStorage`.
+After a failed `claim()` the middleware asks it for the in-flight fingerprint:
+a mismatch answers 422 instead of a retryable 409.
+
+```php
+interface ClaimedFingerprintProvider {
+    public function claimedFingerprint(IdempotencyKey $key): ?IdempotencyFingerprint;
+}
+```
+
+### ClaimedDeadlineProvider (interface)
+
+Optional capability a storage may implement alongside `IdempotencyStorage`.
+On the in-flight 409 the middleware adds `Retry-After: <remaining seconds>`
+from the claim's deadline; a passed deadline or a storage without the
+capability keeps the plain 409. Implemented by `DbIdempotencyStorage`
+(`rasuvaeff/yii3-idempotency-db`).
+
+```php
+interface ClaimedDeadlineProvider {
+    public function claimedDeadline(IdempotencyKey $key): ?\DateTimeImmutable;
+}
+```
+
+### InMemoryIdempotencyStorage
+
+```php
+$storage = new InMemoryIdempotencyStorage($clock);
+```
+
+### IdempotencyMiddleware
+
+```php
+$middleware = new IdempotencyMiddleware(
+    keyExtractor: $extractor,
+    storage: $storage,
+    responseFactory: $responseFactory, // PSR-17
+    clock: $clock,                     // PSR-20
+    scopeResolver: new RequestAttributeScopeResolver(attribute: 'user'), // REQUIRED, no default
+    policy: IdempotencyPolicy::PassThrough,
+    ttlSeconds: 3600,
+    methods: ['POST', 'PUT', 'PATCH'],
+    domainFailureRenderer: null,  // DomainFailureRenderer|null — null keeps every throwable retryable
+    failureClassifier: null,      // FailureClassifier|null — defaults to DefaultFailureClassifier
+    additionalExcludedResponseHeaders: [], // list<string> — ADDED to the built-in deny-list
+                                           // (set-cookie, date, hop-by-hop); it cannot be switched off
+    cacheableRedirectStatuses: [],         // list<int> — 3xx statuses cached like a success
+                                           // (Post/Redirect/Get: [303]); each value in 300-399, unique,
+                                           // anything else throws InvalidArgumentException. Default []
+                                           // keeps every non-2xx retryable
+);
+```
+
+### PayloadIdempotencyKeyExtractor
+
+```php
+$extractor = new PayloadIdempotencyKeyExtractor('command.orderId');       // required (default)
+$extractor = new PayloadIdempotencyKeyExtractor('id', required: false);   // null instead of throwing
+
+$extractor->extract($request); // reads getParsedBody() by dot path; string|int values only
+```
+
+Unresolvable + `required: true` => `MissingKeyException` (thrown before any claim is taken).
+Segments are literal — a payload key containing a dot is not addressable.
+
+### IdempotencyScope / IdempotencyScopeResolver / ScopedIdempotencyKeyExtractor
+
+```php
+interface IdempotencyScopeResolver {
+    public function resolve(ServerRequestInterface $request): IdempotencyScope;
+}
+
+$scope = new IdempotencyScope('orders');   // 1-1024 chars, no control characters; resolves to itself
+$scope->apply($key);                       // IdempotencyKey(sha256(name . "\0" . key->value))
+$scope->equals($other);                    // bool
+
+IdempotencyScope::of($name);               // like the constructor, but collapses a name > 1024 chars to its hash
+                                           // control characters are still rejected at any length
+
+$extractor = new ScopedIdempotencyKeyExtractor(  // kept for compatibility; scope the middleware instead
+    extractor: new HeaderIdempotencyKeyExtractor(),
+    scopeResolver: new RequestTargetScopeResolver(), // scope name = "POST /api/orders" (query excluded)
+);
+```
+
+### RequestAttributeScopeResolver / SharedKeyspaceScopeResolver / CompositeScopeResolver
+
+```php
+// recommended: namespace the key by the authenticated principal
+new RequestAttributeScopeResolver(
+    attribute: 'user',        // request attribute holding the principal; default 'user'
+    anonymous: 'anonymous',   // scope for requests carrying no principal
+    identity: null,           // Closure(mixed): string|int|Stringable|null — for a user object
+);                            // scope name = "caller:identity:<id>", or "caller:anonymous:<name>"
+                              // when the attribute is absent or empty — the two never collide
+
+// documented opt-out: every caller in one keyspace (pre-2.0 behaviour)
+new SharedKeyspaceScopeResolver();  // scope name = "shared"
+
+// stack dimensions: caller + endpoint
+new CompositeScopeResolver(
+    new RequestAttributeScopeResolver(attribute: 'user'),
+    new RequestTargetScopeResolver(),
+);                            // scope name = "21:caller:identity:alice | 16:POST /api/orders"
+                              // every component is length-prefixed, so the separator inside a
+                              // name cannot merge two different compositions
+```
+
+An attribute value that is not string/int/Stringable/null throws
+`InvalidArgumentException` — a deployment error, deliberately NOT turned into a 400.
+
+### FailureKind / FailureClassifier / DefaultFailureClassifier / RetryableFailure
+
+```php
+enum FailureKind { case Domain; case Infrastructure; case Bug; }
+
+interface FailureClassifier {
+    public function classify(\Throwable $failure): FailureKind;
+}
+
+interface RetryableFailure extends \Throwable {}  // marker => Infrastructure
+
+$classifier = new DefaultFailureClassifier([MyBugException::class => FailureKind::Bug]);
+```
+
+Order: overrides (`instanceof`, declaration order) → `RetryableFailure` = Infrastructure →
+any `\Exception` = Domain → everything else (`\Error`) = Infrastructure. `Bug` is never inferred.
+Only `Domain` is cached; `Infrastructure` and `Bug` release the claim and rethrow.
+
+### DomainFailureRenderer
+
+```php
+interface DomainFailureRenderer {
+    public function render(\Throwable $failure, ServerRequestInterface $request): ?ResponseInterface;
+}
+```
+
+Returning `null` declines the failure: claim released, original throwable rethrown.
+Whatever it returns is stored verbatim, so first attempt and replay are byte-identical.
+
+### IdempotencyRecord
+
+```php
+$record = IdempotencyRecord::create($key, $fingerprint, $response, $clock, 3600);
+$record = IdempotencyRecord::restore($key, $fingerprint, $response, $expiresAt); // rehydrate from storage
+$record->isExpired($clock); // bool
+```
+
+## Config (Yii3 config-plugin)
+
+```php
+// config/params.php
+return [
+    'rasuvaeff/yii3-idempotency' => [
+        'headerName' => 'Idempotency-Key',
+        'policy' => 'pass_through',
+        'ttlSeconds' => 3600,
+        'methods' => ['POST', 'PUT', 'PATCH'],
+        // REQUIRED — the container throws while this is null.
+        'callerAttribute' => 'user', // attribute name, or false for SharedKeyspaceScopeResolver
+        'anonymousCaller' => 'anonymous',
+        'scope' => 'auto', // 'auto' — RequestTargetScopeResolver; null — no endpoint dimension; any other string — IdempotencyScope
+    ],
+];
+```
+
+`DomainFailureRenderer` has no default DI binding — wiring one in the application is
+what enables domain-failure caching. `FailureClassifier` is optional: the middleware
+falls back to `DefaultFailureClassifier` when it is null.

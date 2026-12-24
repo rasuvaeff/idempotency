@@ -1,0 +1,345 @@
+# rasuvaeff/yii3-idempotency
+
+[![Stable Version](https://img.shields.io/packagist/v/rasuvaeff/yii3-idempotency.svg?label=stable)](https://packagist.org/packages/rasuvaeff/yii3-idempotency)
+[![Total Downloads](https://img.shields.io/packagist/dt/rasuvaeff/yii3-idempotency.svg)](https://packagist.org/packages/rasuvaeff/yii3-idempotency)
+[![Build](https://img.shields.io/github/actions/workflow/status/rasuvaeff/yii3-idempotency/build.yml?branch=master)](https://github.com/rasuvaeff/yii3-idempotency/actions)
+[![Static analysis](https://img.shields.io/badge/psalm-level-1-blue)](https://psalm.dev)
+[![Coverage](https://img.shields.io/badge/coverage-100%25-brightgreen)](https://github.com/rasuvaeff/yii3-idempotency)
+[![PHP](https://img.shields.io/packagist/dependency-v/rasuvaeff/yii3-idempotency/php)](https://packagist.org/packages/rasuvaeff/yii3-idempotency)
+[![License](https://img.shields.io/packagist/l/rasuvaeff/yii3-idempotency.svg)](https://github.com/rasuvaeff/yii3-idempotency/blob/master/LICENSE.md)
+[English version](README.md)
+
+Middleware ключа идемпотентности для Yii3 API. Предотвращает повторную обработку POST/PUT/PATCH-запросов.
+
+> Используете AI-ассистента? В [llms.txt](llms.txt) — компактный API-справочник, который можно передать модели.
+> Проекты с Composer-плагином [llm/skills](https://github.com/roxblnfk/skills) дополнительно получают agent-скилл этого пакета в `.agents/skills/` автоматически при установке.
+
+## Требования
+
+- PHP 8.3 – 8.6
+- `psr/clock` ^1.0
+- `psr/http-message` ^2.0
+- `psr/http-server-middleware` ^1.0
+
+## Установка
+
+```bash
+composer require rasuvaeff/yii3-idempotency
+```
+
+## Использование
+
+### Базовая настройка
+
+```php
+use Rasuvaeff\Idempotency\HeaderIdempotencyKeyExtractor;
+use Rasuvaeff\Idempotency\IdempotencyMiddleware;
+use Rasuvaeff\Idempotency\InMemoryIdempotencyStorage;
+use Rasuvaeff\Idempotency\RequestAttributeScopeResolver;
+
+$middleware = new IdempotencyMiddleware(
+    keyExtractor: new HeaderIdempotencyKeyExtractor(),
+    storage: new InMemoryIdempotencyStorage($clock),
+    responseFactory: $responseFactory,
+    clock: $clock,
+    // обязательный: кому принадлежит ключ. См. «Скоуп по клиенту» ниже
+    scopeResolver: new RequestAttributeScopeResolver(attribute: 'user'),
+    ttlSeconds: 3600,
+);
+```
+
+### Как это работает
+
+| Сценарий | Результат |
+|---|---|
+| Нет ключа идемпотентности, политика `PassThrough` | Запрос проходит дальше |
+| Нет ключа идемпотентности, политика `Reject` | 400 Bad Request |
+| Первый запрос с ключом | Обработчик выполняется, ответ сохраняется. Заголовок: `Idempotency-Replay: false` |
+| Тот же ключ + тот же payload | Воспроизводится сохранённый ответ (обработчик не вызывается). Заголовок: `Idempotency-Replay: true` |
+| Тот же ключ + другой payload | 422 Unprocessable Content |
+| Тот же ключ + тот же payload во время обработки первого запроса | 409 Conflict, с заголовком `Retry-After`, если сторедж реализует `ClaimedDeadlineProvider` |
+| Тот же ключ + другой payload во время обработки первого запроса | 422 Unprocessable Content, если storage реализует `ClaimedFingerprintProvider`, иначе 409 Conflict |
+| Некорректный ключ (слишком длинный, недопустимые символы) | 400 Bad Request |
+| Тот же ключ + тот же payload, но другой клиент | Обработчик выполняется снова — два клиента никогда не делят одну запись |
+| Ответ обработчика не 2xx (3xx/4xx/5xx) | Ответ НЕ сохраняется — захват освобождается, клиент может повторить запрос с тем же ключом. Исключение: 3xx-статусы из `cacheableRedirectStatuses` сохраняются и воспроизводятся как успех |
+| Обработчик бросил исключение, `DomainFailureRenderer` не задан | Захват освобождается, исключение пробрасывается — повтор снова выполняет обработчик |
+| Обработчик отработал успешно, но `store()` бросил исключение | `store()` вызывается ещё раз; если и он падает, клиент всё равно получает ответ обработчика, а захват **остаётся** — побочные эффекты уже зафиксированы, и освобождённый ключ выполнил бы их при повторе второй раз. Дубликат получает 409, пока не истёк срок захвата в хранилище, после чего ключ обрабатывается как новый — то же окно, что оставляет упавший worker. Об ошибке хранилища ответ не сообщает; хранилище, которое продолжает лежать, уронит следующий запрос в `load()`/`claim()` |
+| Обработчик бросил доменную ошибку, renderer задан | Отрендеренный ответ сохраняется и воспроизводится как успех (см. ниже) |
+| Не сконфигурированный метод (например `GET`, `DELETE`) | Проходит нетронутым — идемпотентность применяется только к `methods` (по умолчанию POST/PUT/PATCH) |
+| Запись с истёкшим TTL | Запрос обрабатывается как новый |
+
+### Классификация ошибок
+
+По умолчанию любое исключение освобождало захват, поэтому детерминированный
+бизнес-исход (`PaymentDeclined`, `InsufficientFunds`) выполнялся повторно.
+Передайте middleware `DomainFailureRenderer` — и доменные ошибки становятся
+частью кэшируемого результата:
+
+```php
+use Rasuvaeff\Idempotency\DefaultFailureClassifier;
+use Rasuvaeff\Idempotency\FailureKind;
+use Rasuvaeff\Idempotency\IdempotencyMiddleware;
+
+$middleware = new IdempotencyMiddleware(
+    keyExtractor: new HeaderIdempotencyKeyExtractor(),
+    storage: $storage,
+    responseFactory: $responseFactory,
+    clock: $clock,
+    scopeResolver: new RequestAttributeScopeResolver(attribute: 'user'),
+    domainFailureRenderer: $renderer,                     // ваш DomainFailureRenderer
+    failureClassifier: new DefaultFailureClassifier([     // необязательные переопределения
+        MisconfiguredGatewayException::class => FailureKind::Bug,
+    ]),
+);
+```
+
+`DefaultFailureClassifier` решает по порядку:
+
+| Throwable | Kind | Эффект |
+|---|---|---|
+| Совпал с явным переопределением (`instanceof`, порядок объявления) | как настроено | как ниже |
+| Реализует `RetryableFailure` | `Infrastructure` | Захват освобождается, повтор снова выполняет обработчик |
+| Любое другое `\Exception` | `Domain` | Рендерится, сохраняется, воспроизводится весь TTL |
+| `\Error` и всё остальное | `Infrastructure` | Захват освобождается, повтор снова выполняет обработчик |
+
+`FailureKind::Bug` никогда не выводится автоматически — объявляйте его
+переопределением. `Bug` и `Infrastructure` одинаково освобождают захват и
+пробрасывают исключение; различие нужно для вашей отчётности.
+
+Middleware кэширует ровно то, что вернул renderer, поэтому первая попытка и
+любое воспроизведение побайтово совпадают. Renderer, вернувший `null`,
+отказывается от ошибки: захват освобождается, исходное исключение
+пробрасывается. Без renderer'а ничего не меняется — любое исключение остаётся
+повторяемым.
+
+Классифицируется только путь с исключением. Обработчик, *вернувший* 4xx-ответ,
+по-прежнему освобождает захват.
+
+### Формы Post/Redirect/Get
+
+Сервер-рендерная форма обычно отвечает на POST редиректом `303 See Other` — на
+страницу с результатом. Такой редирект и есть *исход*, но по умолчанию он не 2xx:
+захват освобождается, и повтор с тем же ключом (двойной клик, повторная
+отправка формы после медленной сети) снова выполняет обработчик и пишет вторую
+запись. Защищён был только конкурентный дубль.
+
+Перечислите статусы, означающие «готово, смотри туда», — и они будут кэшироваться
+и воспроизводиться точно так же, как успех:
+
+```php
+use Rasuvaeff\Idempotency\IdempotencyMiddleware;
+
+$middleware = new IdempotencyMiddleware(
+    // ... keyExtractor, storage, responseFactory, clock, scopeResolver ...
+    cacheableRedirectStatuses: [303],
+);
+```
+
+- Сохранённый и воспроизводимый снапшот сохраняет заголовок `Location` и тело;
+  replay несёт `Idempotency-Replay: true`, как и любой другой.
+- Каждое значение обязано быть 3xx-кодом и уникальным — иначе конструктор
+  бросает `InvalidArgumentException`.
+- Меняется только то, что вы перечислили. Редирект на логин (302) или
+  редирект «доступ запрещён» никогда не закрепляется за ключом, пока вы не
+  внесёте его сами — намеренно: редирект может значить и «готово», и «сначала
+  туда», и знает это только приложение.
+- `Set-Cookie`, `Date` и hop-by-hop заголовки остаются исключёнными из
+  снапшота — встроенный deny-list неотключаем — поэтому воспроизведённый
+  редирект не трогает сессию.
+
+### Скоуп по клиенту
+
+У `scopeResolver` намеренно нет значения по умолчанию. Общее на всех клиентов
+пространство ключей позволяет одному клиенту получить кэшированный ответ
+другого — а путь воспроизведения отдаёт сохранённый ответ, вообще не заходя в
+обработчик, то есть и в его проверки авторизации. Та же дыра позволяет занять
+чужой ключ и заблокировать владельца на весь TTL.
+
+```php
+use Rasuvaeff\Idempotency\RequestAttributeScopeResolver;
+
+// аутентифицированный принципал, который положил в атрибут запроса ваш auth-middleware
+scopeResolver: new RequestAttributeScopeResolver(attribute: 'user');
+
+// в атрибуте лежит объект пользователя, а не идентификатор
+scopeResolver: new RequestAttributeScopeResolver(
+    attribute: 'user',
+    identity: static fn (mixed $user): ?int => $user?->getId(),
+);
+```
+
+Запрос без принципала попадает в пространство `anonymous`, общее для всех
+анонимных клиентов — разделить их не по чему. Не отдавайте приватные для
+клиента данные под ключом идемпотентности на эндпоинте, доступном анонимно.
+Пространство помечено состоянием клиента (`caller:identity:<id>` против
+`caller:anonymous:<name>`), поэтому аутентифицированный клиент с
+идентификатором `anonymous` в него не попадёт.
+
+**Opt-out.** `SharedKeyspaceScopeResolver` помещает всех клиентов в одно
+пространство ключей — поведение версий до 2.0. Это безопасно, только если до
+middleware доходит один принципал: single-tenant-развёртывание, внутренний
+сервис с одним доверенным клиентом или эндпоинт, в ответах которого нет ничего
+приватного для клиента.
+
+```php
+use Rasuvaeff\Idempotency\SharedKeyspaceScopeResolver;
+
+scopeResolver: new SharedKeyspaceScopeResolver();
+```
+
+### Скоуп по эндпоинту
+
+Ключ также идентифицирует запрос, но не эндпоинт, поэтому один и тот же ключ,
+отправленный на два эндпоинта, попал бы в одну запись. `CompositeScopeResolver`
+кладёт пространство имён эндпоинта поверх клиентского:
+
+```php
+use Rasuvaeff\Idempotency\CompositeScopeResolver;
+use Rasuvaeff\Idempotency\IdempotencyScope;
+use Rasuvaeff\Idempotency\RequestTargetScopeResolver;
+
+// клиент + "METHOD /path" — то, что по умолчанию собирает конфиг пакета
+scopeResolver: new CompositeScopeResolver(
+    new RequestAttributeScopeResolver(attribute: 'user'),
+    new RequestTargetScopeResolver(),
+);
+
+// клиент + явное пространство имён, общее для связанных эндпоинтов
+scopeResolver: new CompositeScopeResolver(
+    new RequestAttributeScopeResolver(attribute: 'user'),
+    new IdempotencyScope('orders'),
+);
+```
+
+Ключ хранения становится `sha256(scope . "\0" . key)` — фиксированные 64
+символа, поэтому длинный, но валидный клиентский ключ невозможно вытолкнуть за
+предел в 255 символов. Как следствие, сохранённые ключи непрозрачны: скоупы
+меняют читаемость ключей на отсутствие коллизий. Имя скоупа, которое само
+превысило бы 1024 символа (длинный путь, длинный идентификатор принципала,
+несколько склеенных измерений), сворачивается в хэш, а не отвергается — то есть
+одной только длиной данные запроса не могут превратить запрос в 500. Прочие
+сбои разрешения скоупа (например, атрибут с значением, которое resolver не
+может привести к строке) по-прежнему остаются ошибками: это ошибки развёртывания,
+а не клиентский ввод.
+
+Каждое измерение перед склейкой снабжается префиксом длины
+(`21:caller:identity:alice | 16:POST /api/orders`), поэтому разделитель внутри
+имени не может свести две разные композиции в один скоуп.
+
+`ScopedIdempotencyKeyExtractor` по-прежнему применяет скоуп на уровне
+экстрактора и оставлен для совместимости, но поддерживаемый способ — скоуп на
+middleware: это единственное место, которое нельзя пропустить.
+
+### Ключи из payload
+
+В обработчиках очередей и command-bus ключ лежит внутри payload, а не в
+заголовке:
+
+```php
+use Rasuvaeff\Idempotency\PayloadIdempotencyKeyExtractor;
+
+$extractor = new PayloadIdempotencyKeyExtractor('command.orderId');
+```
+
+Путь читается из распарсенного тела в dot-нотации. Сегменты сопоставляются
+буквально, поэтому до ключа payload с точкой в имени не добраться. Значение,
+которое не разрешилось (отсутствует, `null` или не строка/int), приводит к
+`MissingKeyException`; передайте `required: false`, чтобы вместо этого получить
+`null` и отдать решение политике middleware.
+
+### Конфигурация
+
+```php
+// config/params.php
+return [
+    'rasuvaeff/yii3-idempotency' => [
+        'headerName' => 'Idempotency-Key',
+        'policy' => 'pass_through', // or 'reject'
+        'ttlSeconds' => 3600,
+        'methods' => ['POST', 'PUT', 'PATCH'], // methods idempotency applies to
+        // 3xx-статусы, кэшируемые как успех — для форм Post/Redirect/Get,
+        // отвечающих 303. По умолчанию [] — строгое поведение: любой не-2xx
+        // освобождает захват. Перечисляйте только редиректы, значащие «готово».
+        'cacheableRedirectStatuses' => [],
+        // ОБЯЗАТЕЛЬНО — пока здесь null, контейнер отказывается собирать middleware.
+        // Имя атрибута запроса: ключи скоупятся по принципалу, лежащему в нём.
+        // false: все клиенты в одном пространстве ключей (поведение до 2.0) — см. «Скоуп по клиенту».
+        'callerAttribute' => 'user',
+        'anonymousCaller' => 'anonymous', // пространство имён для запросов без принципала
+        'scope' => 'auto', // 'auto' — по "METHOD /path"; null — одно пространство на все эндпоинты; любая другая строка — явное имя скоупа
+    ],
+];
+```
+
+У `DomainFailureRenderer` нет биндинга по умолчанию — это зона ответственности
+приложения, и именно его регистрация в вашем `config/common/di/*.php` включает
+кэширование доменных ошибок. `FailureClassifier` регистрируется, только чтобы
+переопределить `DefaultFailureClassifier`, на который middleware откатывается сам.
+
+## Публичный API
+
+| Класс | Описание |
+|---|---|
+| `IdempotencyMiddleware` | PSR-15 middleware |
+| `IdempotencyKey` | Валидируемый value object ключа (1-255 символов, `[A-Za-z0-9._-]+`) |
+| `IdempotencyFingerprint` | Fingerprint запроса (method + path + query + хеш body) |
+| `IdempotencyRecord` | Сохраняемая запись с TTL |
+| `IdempotencyResponse` | Захваченный ответ (status, headers, body) |
+| `IdempotencyStorage` | Интерфейс: load, claim, store, release |
+| `ClaimedFingerprintProvider` | Опциональная capability storage: fingerprint захваченного claim — позволяет middleware ответить 422 вместо повторяемого 409, когда ключ переиспользован с другим payload во время обработки |
+| `ClaimedDeadlineProvider` | Опциональная capability storage: deadline захваченного claim — позволяет middleware добавить `Retry-After` (оставшиеся секунды) к in-flight 409. Реализовано в `DbIdempotencyStorage` из `rasuvaeff/yii3-idempotency-db` |
+| `IdempotencyKeyExtractor` | Интерфейс стратегий извлечения ключа |
+| `InMemoryIdempotencyStorage` | In-memory реализация (для тестов) |
+| `HeaderIdempotencyKeyExtractor` | Извлекает ключ из заголовка запроса |
+| `PayloadIdempotencyKeyExtractor` | Извлекает ключ из распарсенного тела по dot-пути |
+| `ScopedIdempotencyKeyExtractor` | Декоратор, задающий извлечённому ключу пространство имён скоупа |
+| `IdempotencyScope` | Валидируемое имя скоупа; сам себе resolver. `of()` сворачивает слишком длинное имя в хэш |
+| `IdempotencyScopeResolver` | Интерфейс разрешения скоупа по запросу |
+| `RequestAttributeScopeResolver` | Задаёт ключу пространство имён по принципалу из атрибута запроса |
+| `SharedKeyspaceScopeResolver` | Помещает всех клиентов в одно пространство ключей — документированный opt-out |
+| `CompositeScopeResolver` | Склеивает несколько измерений скоупа в одно |
+| `RequestTargetScopeResolver` | Выводит скоуп из `METHOD /path` |
+| `IdempotencyPolicy` | Enum: `PassThrough`, `Reject` |
+| `FailureKind` | Enum: `Domain`, `Infrastructure`, `Bug` |
+| `FailureClassifier` | Интерфейс: классифицирует throwable в `FailureKind` |
+| `DefaultFailureClassifier` | Классификатор по типу/маркеру с явными переопределениями |
+| `RetryableFailure` | Маркер-интерфейс для исключений, которые может разрешить повтор |
+| `DomainFailureRenderer` | Интерфейс: рендерит доменную ошибку в кэшируемый ответ |
+| `MissingKeyException` | Бросается, когда обязательный ключ отсутствует в запросе |
+
+## Безопасность
+
+- Ключи скоупятся по клиенту: `scopeResolver` — обязательный аргумент конструктора, поэтому общее на всех клиентов пространство ключей становится осознанным документированным выбором (`SharedKeyspaceScopeResolver`), а не случайностью. Без него один клиент может получить кэшированный ответ другого, а путь воспроизведения не заходит в обработчик — то есть и в его проверки авторизации
+- `Set-Cookie`, `Date` и hop-by-hop заголовки ответа никогда не сохраняются: идентификатор, который переносят именно *эти* заголовки (прежде всего сессионная кука), не попадает в строку хранилища на весь TTL, а протухшая кука не воспроизводится. Идентификаторы в теле ответа или в ваших собственных заголовках сохраняются и воспроизводятся как есть — перечислите их в `additionalExcludedResponseHeaders`: он дополняет встроенный список и не может его отключить
+- Некорректный ключ из недоверенного запроса даёт 400, а не 500 — клиент не может одним заголовком генерировать неперехваченные исключения
+- Fingerprint включает method, path, query string и body — предотвращает подмену payload
+- Stream тела запроса перематывается после снятия fingerprint — обработчики могут читать его повторно
+- Кэшируются только 2xx-ответы, **которые вернул обработчик**; не-2xx (включая повторяемые 409/423/429 и любые 5xx) освобождают захват, поэтому временный сбой не воспроизводится весь TTL. Два осознанных исключения, оба opt-in: отрендеренная доменная ошибка — с тем статусом, который выбрал renderer, — и 3xx-статусы, перечисленные в `cacheableRedirectStatuses`; редирект вне списка никогда не закрепляется за ключом
+- Брошенные исключения кэшируются, только если настроен `DomainFailureRenderer` **и** классификатор назвал их `Domain`. `\Error`, всё помеченное `RetryableFailure` и всё, что вы переопределили как `Bug`, всегда освобождают захват — временный сбой по-прежнему невозможно закрепить на весь TTL. Классифицируйте консервативно: ошибка, закэшированная как `Domain`, воспроизводится до истечения записи
+- Скоуп хеширует клиентский ключ вместе с именем скоупа, поэтому имя скоупа никогда не возвращается наружу, а длинный ключ не может выйти за предел длины
+- Идемпотентность применяется только к сконфигурированным `methods` (по умолчанию POST/PUT/PATCH) — безопасные методы проходят дальше
+- Атомарный claim предотвращает состояния гонки (в персистентных storage-адаптерах)
+- TTL предотвращает бессрочное хранение
+
+## Примеры
+
+См. [`examples/`](examples/) — запускаемые скрипты.
+
+## Разработка
+
+```bash
+make install
+make build
+make cs-fix
+make test
+make test-coverage
+make mutation
+make release-check
+```
+
+`make test-coverage` и `make mutation` поднимают `pcov` внутри контейнера
+`composer:2`, потому что в базовом образе нет драйвера покрытия.
+
+## Лицензия
+
+BSD-3-Clause. См. [LICENSE.md](LICENSE.md).
