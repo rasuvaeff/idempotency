@@ -5,42 +5,39 @@ declare(strict_types=1);
 namespace Rasuvaeff\Idempotency;
 
 /**
- * Classifies a thrown failure without knowing anything about the application:
+ * Classifies a thrown failure by the classes the application declared:
  *
- * 1. explicit overrides, in declaration order — the first matching class wins;
- * 2. {@see RetryableFailure} implementations — {@see FailureKind::Infrastructure};
- * 3. any other `\Exception` — {@see FailureKind::Domain};
- * 4. everything else (`\Error` and friends) — {@see FailureKind::Infrastructure}.
+ * 1. {@see RetryableFailure} implementations — {@see FailureKind::Infrastructure},
+ *    even when a parent class is declared otherwise;
+ * 2. declared classes, in declaration order — the first match wins;
+ * 3. everything else — {@see FailureKind::Infrastructure}.
  *
- * {@see FailureKind::Bug} is never inferred: a defect is indistinguishable from
- * a domain outcome by type alone, so it has to be declared as an override.
+ * Only a declared class can be {@see FailureKind::Domain}. A connection error
+ * and a declined payment are both plain exceptions, and guessing wrong pins a
+ * transient failure to the key until the record expires.
  *
  * @api
  */
 final readonly class DefaultFailureClassifier implements FailureClassifier
 {
     /**
-     * @param array<class-string, FailureKind> $overrides class name (matched with `instanceof`) => kind
+     * @param array<class-string, FailureKind> $kinds class or interface name (matched with `instanceof`) => kind
      */
     public function __construct(
-        private array $overrides = [],
+        private array $kinds = [],
     ) {}
 
     #[\Override]
     public function classify(\Throwable $failure): FailureKind
     {
-        foreach ($this->overrides as $class => $kind) {
-            if ($failure instanceof $class) {
-                return $kind;
-            }
-        }
-
         if ($failure instanceof RetryableFailure) {
             return FailureKind::Infrastructure;
         }
 
-        if ($failure instanceof \Exception) {
-            return FailureKind::Domain;
+        foreach ($this->kinds as $class => $kind) {
+            if ($failure instanceof $class) {
+                return $kind;
+            }
         }
 
         return FailureKind::Infrastructure;

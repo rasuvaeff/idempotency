@@ -37,6 +37,27 @@ final class IdempotencyRecordTest
         Assert::same($record->expiresAt->format('c'), '2025-01-01T01:00:00+00:00');
     }
 
+    #[\Testo\Data\DataProvider('invalidTtlProvider')]
+    public function rejectsATtlBelowOneSecond(int $ttlSeconds): void
+    {
+        \Testo\Expect::exception(\InvalidArgumentException::class)->withMessage('TTL seconds must be greater than 0');
+
+        $this->createRecord(new FakeClock('2026-01-01 12:00:00'), ttlSeconds: $ttlSeconds);
+    }
+
+    public static function invalidTtlProvider(): iterable
+    {
+        yield 'zero' => [0];
+        yield 'negative' => [-1];
+    }
+
+    public function acceptsATtlOfOneSecond(): void
+    {
+        $record = $this->createRecord(new FakeClock('2026-01-01 12:00:00'), ttlSeconds: 1);
+
+        Assert::same($record->expiresAt->format('H:i:s'), '12:00:01');
+    }
+
     public function isNotExpiredBeforeExpiry(): void
     {
         $clock = new FakeClock();

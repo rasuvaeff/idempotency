@@ -41,13 +41,15 @@ echo 'Same storage key: ' . ($orders->apply($key)->equals($payments->apply($key)
 echo "\n== Failure classification ==\n";
 
 $classifier = new DefaultFailureClassifier([
+    DomainException::class => FailureKind::Domain,
     LogicException::class => FailureKind::Bug,
 ]);
 
 $failures = [
-    'domain (plain exception)' => new RuntimeException('payment declined'),
-    'retryable (marker)' => new class ('gateway timeout') extends RuntimeException implements RetryableFailure {},
-    'bug (override)' => new LogicException('impossible state'),
+    'domain (declared)' => new DomainException('payment declined'),
+    'retryable (marker)' => new class ('gateway timeout') extends DomainException implements RetryableFailure {},
+    'undeclared exception' => new RuntimeException('connection reset'),
+    'bug (declared)' => new LogicException('impossible state'),
     'infrastructure (error)' => new Error('out of memory'),
 ];
 

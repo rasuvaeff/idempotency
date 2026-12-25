@@ -32,9 +32,20 @@ final class DefaultFailureClassifierTest
         Assert::instanceOf($this->classifier, FailureClassifier::class);
     }
 
-    public function classifiesPlainExceptionAsDomain(): void
+    /**
+     * A connection error is a plain exception too: nothing is a domain outcome
+     * until the application says so.
+     */
+    public function anUndeclaredExceptionIsNotADomainFailure(): void
     {
-        Assert::same($this->classifier->classify(new FakeDomainException('declined')), FailureKind::Domain);
+        Assert::same($this->classifier->classify(new FakeDomainException('declined')), FailureKind::Infrastructure);
+    }
+
+    public function aDeclaredClassIsADomainFailure(): void
+    {
+        $classifier = new DefaultFailureClassifier([FakeDomainException::class => FailureKind::Domain]);
+
+        Assert::same($classifier->classify(new FakeDomainException('declined')), FailureKind::Domain);
     }
 
     public function classifiesRetryableMarkerAsInfrastructure(): void
@@ -55,28 +66,32 @@ final class DefaultFailureClassifierTest
         Assert::same($this->classifier->classify(new \TypeError('bad type')), FailureKind::Infrastructure);
     }
 
-    public function overrideWinsOverExceptionDefault(): void
+    public function aClassCanBeDeclaredABug(): void
     {
         $classifier = new DefaultFailureClassifier([FakeDomainException::class => FailureKind::Bug]);
 
         Assert::same($classifier->classify(new FakeDomainException('oops')), FailureKind::Bug);
     }
 
-    public function overrideWinsOverRetryableMarker(): void
+    /**
+     * The marker singles out the transient members of a declared family.
+     */
+    public function theRetryableMarkerWinsOverADeclaredParent(): void
     {
-        $classifier = new DefaultFailureClassifier([FakeRetryableException::class => FailureKind::Domain]);
+        $classifier = new DefaultFailureClassifier([\Exception::class => FailureKind::Domain]);
 
-        Assert::same($classifier->classify(new FakeRetryableException('nope')), FailureKind::Domain);
+        Assert::same($classifier->classify(new FakeRetryableException('timeout')), FailureKind::Infrastructure);
+        Assert::same($classifier->classify(new FakeDomainException('declined')), FailureKind::Domain);
     }
 
-    public function overrideMatchesByInstanceOf(): void
+    public function aDeclaredClassMatchesByInstanceOf(): void
     {
         $classifier = new DefaultFailureClassifier([\RuntimeException::class => FailureKind::Bug]);
 
         Assert::same($classifier->classify(new FakeDomainException('oops')), FailureKind::Bug);
     }
 
-    public function overrideDeclarationOrderDecidesTheWinner(): void
+    public function declarationOrderDecidesTheWinner(): void
     {
         $classifier = new DefaultFailureClassifier([
             FakeDomainException::class => FailureKind::Domain,
@@ -86,18 +101,18 @@ final class DefaultFailureClassifierTest
         Assert::same($classifier->classify(new FakeDomainException('oops')), FailureKind::Domain);
     }
 
-    public function overrideThatDoesNotMatchFallsBackToDefaults(): void
+    public function aClassThatDoesNotMatchDecidesNothing(): void
     {
-        $classifier = new DefaultFailureClassifier([\LogicException::class => FailureKind::Bug]);
+        $classifier = new DefaultFailureClassifier([\LogicException::class => FailureKind::Domain]);
 
-        Assert::same($classifier->classify(new FakeDomainException('oops')), FailureKind::Domain);
+        Assert::same($classifier->classify(new FakeDomainException('oops')), FailureKind::Infrastructure);
     }
 
     #[Property(runs: 200)]
     public function retryableMarkerIsNeverADomainFailure(string $message): void
     {
         Assert::same(
-            (new DefaultFailureClassifier())->classify(new FakeRetryableException($message)),
+            (new DefaultFailureClassifier([\Throwable::class => FailureKind::Domain]))->classify(new FakeRetryableException($message)),
             FailureKind::Infrastructure,
         );
     }

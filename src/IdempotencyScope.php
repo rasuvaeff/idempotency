@@ -11,7 +11,7 @@ use Psr\Http\Message\ServerRequestInterface;
  * not a scope get independent storage records instead of colliding on one.
  *
  * A scope is also a resolver of itself, so it can be handed straight to
- * {@see ScopedIdempotencyKeyExtractor} when the scope is static.
+ * {@see IdempotencyMiddleware} when the scope is static.
  *
  * @api
  */

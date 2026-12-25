@@ -11,7 +11,12 @@ use Psr\Http\Message\ServerRequestInterface;
  */
 final readonly class IdempotencyFingerprint
 {
-    public function __construct(public string $hash) {}
+    public function __construct(public string $hash)
+    {
+        if ($hash === '') {
+            throw new \InvalidArgumentException('Fingerprint hash must not be empty');
+        }
+    }
 
     public static function fromRequest(ServerRequestInterface $request): self
     {

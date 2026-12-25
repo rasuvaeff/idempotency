@@ -36,8 +36,9 @@ under its `Idempotency-Key` header and replays it on retries. Namespace
    but only if the renderer actually returns a `ResponseInterface`. A renderer
    returning `null` declines the failure, and a renderer that throws is treated
    the same way: the claim is released and the original throwable is rethrown.
-   `\Error`, anything implementing `RetryableFailure`, and anything overridden
-   as `Bug` also release the claim. Classify conservatively — a transient
+   `DefaultFailureClassifier` calls `Domain` only the classes declared in its
+   constructor; anything else, and anything implementing `RetryableFailure`,
+   releases the claim. Declare conservatively — a transient
    failure mislabelled `Domain` is pinned until the record expires.
 
 3. **Conflict semantics are fixed contract.** Same key + different payload
@@ -48,7 +49,8 @@ under its `Idempotency-Key` header and replays it on retries. Namespace
    called. Key format: 1-255 chars, `[A-Za-z0-9._-]+`.
 
    A malformed key (too long, illegal characters) coming off the request is a
-   400, not an unhandled exception. `MissingKeyException` still propagates.
+   400, not an unhandled exception. So is a key the extractor requires and the
+   request does not carry.
 
    Every key is namespaced by the middleware's required `scopeResolver` before
    it reaches storage: `sha256(scope . "\0" . key)` — a fixed 64 chars, so
@@ -86,6 +88,7 @@ under its `Idempotency-Key` header and replays it on retries. Namespace
 6. **No configuration here.** This package ships no DI or params. Yii3 wiring
    lives in `rasuvaeff/yii3-idempotency` (it binds the middleware, never
    `IdempotencyStorage`); storages come from `rasuvaeff/idempotency-redis`,
+   `rasuvaeff/idempotency-pdo`,
    `rasuvaeff/yii3-idempotency-db` or the application.
 
 ## Canonical usage
@@ -104,7 +107,8 @@ $middleware = new IdempotencyMiddleware(
 
 Keys can also come from the payload instead of a header:
 `new PayloadIdempotencyKeyExtractor('command.orderId')` — unresolvable paths
-throw `MissingKeyException` unless constructed with `required: false`.
+throw `MissingKeyException`, which the middleware answers with 400, unless
+constructed with `required: false`.
 
 ## Full API
 

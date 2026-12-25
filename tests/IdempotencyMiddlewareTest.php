@@ -137,6 +137,8 @@ final class IdempotencyMiddlewareTest
         $response = $middleware->process($request, $handler);
 
         Assert::same($response->getStatusCode(), 400);
+        Assert::same($response->getHeaderLine('Content-Type'), 'application/json');
+        Assert::same((string) $response->getBody(), '{"error":"Bad Request","message":"Idempotency key is required"}');
         Assert::same($handler->getCallCount(), 0);
     }
 
@@ -1349,6 +1351,34 @@ final class IdempotencyMiddlewareTest
         Assert::null($this->storage->load($this->storageKey('key-1')));
     }
 
+    /**
+     * A renderer alone caches nothing: with no class declared, a declined
+     * payment and a lost connection look the same.
+     */
+    public function anUndeclaredFailureIsNotCachedEvenWithARenderer(): void
+    {
+        $middleware = new IdempotencyMiddleware(
+            keyExtractor: $this->extractor,
+            storage: $this->storage,
+            responseFactory: new FakeResponseFactory(),
+            clock: $this->clock,
+            scopeResolver: new SharedKeyspaceScopeResolver(),
+            domainFailureRenderer: new FakeDomainFailureRenderer(),
+            failureClassifier: null,
+        );
+        $failure = new FakeDomainException('connection reset');
+        $thrown = null;
+
+        try {
+            $middleware->process($this->keyedRequest(), new FakeHandler(throwable: $failure));
+        } catch (FakeDomainException $e) {
+            $thrown = $e;
+        }
+
+        Assert::same($thrown, $failure);
+        Assert::same($middleware->process($this->keyedRequest(), new FakeHandler())->getStatusCode(), 200);
+    }
+
     public function classifierIsNotConsultedWithoutARenderer(): void
     {
         $classifier = new CountingFailureClassifier();
@@ -1401,6 +1431,7 @@ final class IdempotencyMiddlewareTest
             clock: $this->clock,
             scopeResolver: new SharedKeyspaceScopeResolver(),
             domainFailureRenderer: new FakeDomainFailureRenderer(),
+            failureClassifier: new DefaultFailureClassifier([FakeDomainException::class => FailureKind::Domain]),
         );
         $request = $this->keyedRequest();
 
@@ -1533,6 +1564,7 @@ final class IdempotencyMiddlewareTest
             clock: $this->clock,
             scopeResolver: new SharedKeyspaceScopeResolver(),
             domainFailureRenderer: new FakeDomainFailureRenderer(),
+            failureClassifier: new DefaultFailureClassifier([FakeDomainException::class => FailureKind::Domain]),
         );
 
         $response = $middleware->process(
@@ -1616,6 +1648,7 @@ final class IdempotencyMiddlewareTest
             clock: $clock,
             scopeResolver: new SharedKeyspaceScopeResolver(),
             domainFailureRenderer: new FakeDomainFailureRenderer(statusCode: $statusCode),
+            failureClassifier: new DefaultFailureClassifier([FakeDomainException::class => FailureKind::Domain]),
         );
         $request = $this->keyedRequest();
         $handler = new FakeHandler(throwable: new FakeDomainException($message));
@@ -1665,10 +1698,10 @@ final class IdempotencyMiddlewareTest
     }
 
     /**
-     * A required-but-absent key is a contract of the extractor, not a malformed
-     * value: it must keep propagating past the 400 guard.
+     * A key the extractor requires and the client did not send is the client's
+     * error, answered like the `Reject` policy answers it.
      */
-    public function missingKeyExceptionStillPropagates(): void
+    public function requiredKeyMissingFromThePayloadIsABadRequest(): void
     {
         $middleware = new IdempotencyMiddleware(
             keyExtractor: new PayloadIdempotencyKeyExtractor('order.id'),
@@ -1677,13 +1710,41 @@ final class IdempotencyMiddlewareTest
             clock: $this->clock,
             scopeResolver: new SharedKeyspaceScopeResolver(),
         );
+        $handler = new FakeHandler();
+
+        $response = $middleware->process(new FakeRequest(method: 'POST'), $handler);
+
+        Assert::same($response->getStatusCode(), 400);
+        Assert::same($response->getHeaderLine('Content-Type'), 'application/json');
+        Assert::same((string) $response->getBody(), '{"error":"Bad Request","message":"Idempotency key is required"}');
+        Assert::same($handler->getCallCount(), 0);
+    }
+
+    /**
+     * Only the extractor's own exception is the client's error: the same class
+     * thrown by the handler is a failure like any other.
+     */
+    public function missingKeyExceptionOfTheHandlerIsNotABadRequest(): void
+    {
+        $failure = new MissingKeyException('from the handler');
+        $handler = new readonly class ($failure) implements \Psr\Http\Server\RequestHandlerInterface {
+            public function __construct(private MissingKeyException $failure) {}
+
+            #[\Override]
+            public function handle(\Psr\Http\Message\ServerRequestInterface $request): \Psr\Http\Message\ResponseInterface
+            {
+                throw $this->failure;
+            }
+        };
+        $thrown = null;
 
         try {
-            $middleware->process(new FakeRequest(method: 'POST'), new FakeHandler());
-            Assert::fail('Expected MissingKeyException');
-        } catch (MissingKeyException) {
-            Assert::true(actual: true);
+            $this->middleware->process(new FakeRequest(method: 'POST', headers: ['idempotency-key' => ['key-1']]), $handler);
+        } catch (MissingKeyException $e) {
+            $thrown = $e;
         }
+
+        Assert::same($thrown, $failure);
     }
 
     /**
@@ -1697,7 +1758,7 @@ final class IdempotencyMiddlewareTest
             storage: $this->storage,
             responseFactory: new FakeResponseFactory(),
             clock: $this->clock,
-            scopeResolver: new RequestAttributeScopeResolver(),
+            scopeResolver: new RequestAttributeScopeResolver(attribute: 'user'),
         );
 
         try {
@@ -1845,7 +1906,7 @@ final class IdempotencyMiddlewareTest
             storage: $this->storage,
             responseFactory: new FakeResponseFactory(),
             clock: $this->clock,
-            scopeResolver: new RequestAttributeScopeResolver(),
+            scopeResolver: new RequestAttributeScopeResolver(attribute: 'user'),
         );
         $handler = new FakeHandler();
 
@@ -1862,7 +1923,7 @@ final class IdempotencyMiddlewareTest
             storage: $this->storage,
             responseFactory: new FakeResponseFactory(),
             clock: $this->clock,
-            scopeResolver: new RequestAttributeScopeResolver(),
+            scopeResolver: new RequestAttributeScopeResolver(attribute: 'user'),
         );
         $handler = new FakeHandler();
 
@@ -1884,7 +1945,7 @@ final class IdempotencyMiddlewareTest
             responseFactory: new FakeResponseFactory(),
             clock: $this->clock,
             scopeResolver: new CompositeScopeResolver(
-                new RequestAttributeScopeResolver(),
+                new RequestAttributeScopeResolver(attribute: 'user'),
                 new RequestTargetScopeResolver(),
             ),
         );
@@ -1930,7 +1991,7 @@ final class IdempotencyMiddlewareTest
             scopeResolver: new SharedKeyspaceScopeResolver(),
             ttlSeconds: 3600,
             domainFailureRenderer: $renderer,
-            failureClassifier: $classifier,
+            failureClassifier: $classifier ?? new DefaultFailureClassifier([FakeDomainException::class => FailureKind::Domain]),
         );
     }
 
