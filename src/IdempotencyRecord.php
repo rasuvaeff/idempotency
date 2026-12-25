@@ -25,6 +25,10 @@ final readonly class IdempotencyRecord
         ClockInterface $clock,
         int $ttlSeconds,
     ): self {
+        if ($ttlSeconds < 1) {
+            throw new \InvalidArgumentException('TTL seconds must be greater than 0');
+        }
+
         return new self(
             key: $key,
             fingerprint: $fingerprint,

@@ -25,8 +25,6 @@ use Psr\Http\Message\ServerRequestInterface;
  */
 final readonly class RequestAttributeScopeResolver implements IdempotencyScopeResolver
 {
-    public const string DEFAULT_ATTRIBUTE = 'user';
-
     public const string DEFAULT_ANONYMOUS = 'anonymous';
 
     /**
@@ -56,14 +54,15 @@ final readonly class RequestAttributeScopeResolver implements IdempotencyScopeRe
     private string $anonymous;
 
     /**
-     * @param string $attribute request attribute holding the authenticated principal
+     * @param string $attribute request attribute holding the authenticated principal; no default, because a
+     *                          wrong name makes every caller anonymous and shares one keyspace among them
      * @param string $anonymous scope name used when the attribute is absent or empty
      * @param (\Closure(mixed): (string|int|\Stringable|null))|null $identity maps the attribute value to an
      *                                                                       identity; needed when the attribute
      *                                                                       holds a user object
      */
     public function __construct(
-        string $attribute = self::DEFAULT_ATTRIBUTE,
+        string $attribute,
         string $anonymous = self::DEFAULT_ANONYMOUS,
         private ?\Closure $identity = null,
     ) {

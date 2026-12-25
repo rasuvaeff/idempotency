@@ -53,7 +53,7 @@ $middleware = new IdempotencyMiddleware(
 | Scenario | Result |
 |---|---|
 | No idempotency key, `PassThrough` policy | Request passes through |
-| No idempotency key, `Reject` policy | 400 Bad Request |
+| No idempotency key, `Reject` policy, or an extractor that requires one | 400 Bad Request |
 | First request with key | Handler processes, response stored. Header: `Idempotency-Replay: false` |
 | Same key + same payload | Stored response replayed (handler not called). Header: `Idempotency-Replay: true` |
 | Same key + different payload | 422 Unprocessable Content |
@@ -71,10 +71,10 @@ $middleware = new IdempotencyMiddleware(
 
 ### Failure classification
 
-By default every throwable released the claim, so a deterministic business
-outcome (`PaymentDeclined`, `InsufficientFunds`) was re-executed on retry. Give
-the middleware a `DomainFailureRenderer` and domain failures become part of the
-cached outcome instead:
+By default every throwable releases the claim, so a deterministic business
+outcome (`PaymentDeclined`, `InsufficientFunds`) is re-executed on retry. To
+make such a failure part of the cached outcome, give the middleware **both** a
+`DomainFailureRenderer` and the classes that count as domain failures:
 
 ```php
 use Rasuvaeff\Idempotency\DefaultFailureClassifier;
@@ -88,8 +88,9 @@ $middleware = new IdempotencyMiddleware(
     clock: $clock,
     scopeResolver: new RequestAttributeScopeResolver(attribute: 'user'),
     domainFailureRenderer: $renderer,                     // your DomainFailureRenderer
-    failureClassifier: new DefaultFailureClassifier([     // optional overrides
-        MisconfiguredGatewayException::class => FailureKind::Bug,
+    failureClassifier: new DefaultFailureClassifier([     // what may be cached
+        PaymentDeclined::class => FailureKind::Domain,
+        InsufficientFunds::class => FailureKind::Domain,
     ]),
 );
 ```
@@ -98,14 +99,16 @@ $middleware = new IdempotencyMiddleware(
 
 | Throwable | Kind | Effect |
 |---|---|---|
-| Matches an explicit override (`instanceof`, declaration order) | as configured | as below |
 | Implements `RetryableFailure` | `Infrastructure` | Claim released, retry re-runs the handler |
-| Any other `\Exception` | `Domain` | Rendered, stored, replayed for the whole TTL |
-| `\Error` and everything else | `Infrastructure` | Claim released, retry re-runs the handler |
+| Matches a declared class (`instanceof`, declaration order) | as declared | `Domain`: rendered, stored, replayed for the whole TTL |
+| Everything else | `Infrastructure` | Claim released, retry re-runs the handler |
 
-`FailureKind::Bug` is never inferred — declare it via an override. Both `Bug` and
-`Infrastructure` release the claim and rethrow; the distinction is for your own
-reporting.
+Without declared classes nothing is cached, even with a renderer: a lost
+connection and a declined payment are both plain exceptions, and a wrong guess
+would replay the lost connection until the record expires. `RetryableFailure`
+marks the transient members of a declared family, a gateway timeout extending
+your payment exception, for example. Both `Bug` and `Infrastructure` release the
+claim and rethrow; the distinction is for your own reporting.
 
 The middleware caches exactly what the renderer returns, so the first attempt and
 every replay are byte-identical. A renderer that returns `null` declines the
@@ -176,7 +179,7 @@ namespace is tagged by caller state (`caller:identity:<id>` against
 to read `anonymous` never lands in it.
 
 **Opt-out.** `SharedKeyspaceScopeResolver` puts every caller in one keyspace,
-which is the pre-2.0 behaviour. It is safe only when a single principal can
+so nothing separates one client from another. It is safe only when a single principal can
 reach the middleware — a single-tenant deployment, an internal service with one
 trusted client, or an endpoint whose responses hold nothing caller-private.
 
@@ -197,7 +200,7 @@ use Rasuvaeff\Idempotency\CompositeScopeResolver;
 use Rasuvaeff\Idempotency\IdempotencyScope;
 use Rasuvaeff\Idempotency\RequestTargetScopeResolver;
 
-// caller + "METHOD /path" — the wiring the bundled config builds by default
+// caller + "METHOD /path" — what rasuvaeff/yii3-idempotency builds by default
 scopeResolver: new CompositeScopeResolver(
     new RequestAttributeScopeResolver(attribute: 'user'),
     new RequestTargetScopeResolver(),
@@ -224,10 +227,6 @@ Each dimension is length-prefixed before the parts are joined (`21:caller:identi
 so the separator appearing inside a name cannot make two different compositions
 resolve to one scope.
 
-`ScopedIdempotencyKeyExtractor` still applies a scope at the extractor level and
-is kept for compatibility, but scoping the middleware is the supported way: it
-is the one place that cannot be left out.
-
 ### Keys from the payload
 
 For queue handlers and command-bus consumers the key lives inside the payload
@@ -242,14 +241,16 @@ $extractor = new PayloadIdempotencyKeyExtractor('command.orderId');
 The path is read from the parsed body with dot notation. Segments are matched
 literally, so a payload key containing a dot is not addressable. A value that
 resolves to nothing (missing, `null`, or not a string/int) throws
-`MissingKeyException`; pass `required: false` to resolve to `null` instead and
-let the middleware policy decide.
+`MissingKeyException`, which the middleware answers with 400; pass
+`required: false` to resolve to `null` instead and let the middleware policy
+decide. Code that calls an extractor on its own catches the exception itself.
 
 ### Storages and framework wiring
 
 | Package | What it gives |
 |---|---|
 | `rasuvaeff/idempotency-redis` | `RedisIdempotencyStorage` over `ext-redis` or `predis/predis` |
+| `rasuvaeff/idempotency-pdo` | `PdoIdempotencyStorage` over plain PDO: MySQL, MariaDB, PostgreSQL, SQLite |
 | `rasuvaeff/yii3-idempotency-db` | `DbIdempotencyStorage` over `yiisoft/db` with migrations |
 | `rasuvaeff/yii3-idempotency` | Yii3 config-plugin wiring of the middleware: DI definitions and the `params` keys. The container refuses to build the middleware until `callerAttribute` is set |
 
@@ -288,12 +289,11 @@ its deadline can neither overwrite nor release the new owner's.
 | `IdempotencyStorage` | Interface: load, claim, store, release |
 | `IdempotencyClaim` | Receipt of a successful `claim()`: key, fingerprint and the storage's ownership token; handed back to `store()` and `release()` |
 | `ClaimedFingerprintProvider` | Optional storage capability: the fingerprint of an in-flight claim — lets the middleware answer 422 instead of a retryable 409 when a key is reused with a different payload mid-flight |
-| `ClaimedDeadlineProvider` | Optional storage capability: the deadline of an in-flight claim — lets the middleware add `Retry-After` (remaining seconds) to the in-flight 409. `RedisIdempotencyStorage` (`rasuvaeff/idempotency-redis`) and `DbIdempotencyStorage` (`rasuvaeff/yii3-idempotency-db`) implement it |
+| `ClaimedDeadlineProvider` | Optional storage capability: the deadline of an in-flight claim — lets the middleware add `Retry-After` (remaining seconds) to the in-flight 409. `RedisIdempotencyStorage` (`rasuvaeff/idempotency-redis`), `PdoIdempotencyStorage` (`rasuvaeff/idempotency-pdo`) and `DbIdempotencyStorage` (`rasuvaeff/yii3-idempotency-db`) implement it |
 | `IdempotencyKeyExtractor` | Interface for key extraction strategies |
 | `InMemoryIdempotencyStorage` | In-memory implementation (for testing) |
 | `HeaderIdempotencyKeyExtractor` | Extracts key from request header |
 | `PayloadIdempotencyKeyExtractor` | Extracts key from the parsed body by dot path |
-| `ScopedIdempotencyKeyExtractor` | Decorator namespacing the extracted key with a scope |
 | `IdempotencyScope` | Validated scope name; also resolves to itself. `of()` collapses an over-long name to its hash |
 | `IdempotencyScopeResolver` | Interface for per-request scope resolution |
 | `RequestAttributeScopeResolver` | Namespaces the key by the authenticated principal in a request attribute |
@@ -303,20 +303,20 @@ its deadline can neither overwrite nor release the new owner's.
 | `IdempotencyPolicy` | Enum: `PassThrough`, `Reject` |
 | `FailureKind` | Enum: `Domain`, `Infrastructure`, `Bug` |
 | `FailureClassifier` | Interface: classifies a throwable into a `FailureKind` |
-| `DefaultFailureClassifier` | Marker/type-based classifier with explicit overrides |
+| `DefaultFailureClassifier` | Classifier by declared classes; what is not declared stays retryable |
 | `RetryableFailure` | Marker interface for exceptions a retry may resolve |
 | `DomainFailureRenderer` | Interface: renders a domain failure into a cacheable response |
-| `MissingKeyException` | Thrown when a required key is absent from the request |
+| `MissingKeyException` | Thrown by an extractor when a required key is absent; the middleware answers 400 |
 
 ## Security
 
 - Keys are namespaced by the caller: `scopeResolver` is a required constructor argument, so a keyspace shared across clients is a deliberate, documented choice (`SharedKeyspaceScopeResolver`) and never an accident. Without it one client can replay another client's cached response, and the replay path never enters the handler — never reaching its authorization checks
 - `Set-Cookie`, `Date` and hop-by-hop response headers are never captured, so an identifier carried by one of *those* headers — a session cookie above all — does not end up in a storage row for the whole TTL and a stale cookie is never replayed. Identifiers in the response body or in your own headers are stored and replayed as-is: name them in `additionalExcludedResponseHeaders`, which extends the built-in list and cannot switch it off
-- A malformed key from an untrusted request answers 400, not 500 — a client cannot generate unhandled exceptions with one header
+- A malformed or missing key in an untrusted request answers 400, not 500 — a client cannot generate unhandled exceptions with a header or a payload field
 - Fingerprint includes method, path, query string, and body — prevents payload substitution
 - Request body stream is rewound after fingerprinting — handlers can re-read it
 - Only 2xx responses **returned by the handler** are cached; non-2xx (incl. retryable 409/423/429 and any 5xx) release the claim, so a transient failure cannot be replayed for the whole TTL. Two deliberate exceptions, both opt-in: a rendered domain failure, cached at whatever status the renderer chose, and the 3xx statuses you list in `cacheableRedirectStatuses` — a redirect you did not list is never pinned to a key
-- Thrown failures are cached only when you configure a `DomainFailureRenderer` **and** the classifier calls them `Domain`. `\Error`, anything marked `RetryableFailure`, and anything you override as `Bug` always release the claim — a transient failure still cannot be pinned for the whole TTL. Classify conservatively: a failure cached as `Domain` is replayed until the record expires
+- Thrown failures are cached only when you configure a `DomainFailureRenderer` **and** the classifier calls them `Domain`. Everything you did not declare, and anything marked `RetryableFailure`, releases the claim — a transient failure still cannot be pinned for the whole TTL. Classify conservatively: a failure cached as `Domain` is replayed until the record expires
 - Scoping hashes the client key together with the scope, so a scope name is never echoed back and a long key cannot be pushed past the length limit
 - Idempotency applies only to the configured `methods` (default POST/PUT/PATCH) — safe methods pass through
 - Atomic claim prevents race conditions (in persistent storage adapters)

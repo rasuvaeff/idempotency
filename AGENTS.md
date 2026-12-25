@@ -12,7 +12,7 @@ Namespace: `Rasuvaeff\Idempotency`.
 Public API: `IdempotencyMiddleware`, `IdempotencyKey`, `IdempotencyFingerprint`, `IdempotencyRecord`,
 `IdempotencyResponse`, `IdempotencyStorage`, `IdempotencyClaim`, `ClaimedFingerprintProvider`, `ClaimedDeadlineProvider`, `InMemoryIdempotencyStorage`,
 `HeaderIdempotencyKeyExtractor`, `PayloadIdempotencyKeyExtractor`,
-`ScopedIdempotencyKeyExtractor`, `IdempotencyScope`, `IdempotencyScopeResolver`,
+`IdempotencyScope`, `IdempotencyScopeResolver`,
 `RequestTargetScopeResolver`, `RequestAttributeScopeResolver`,
 `SharedKeyspaceScopeResolver`, `CompositeScopeResolver`, `IdempotencyPolicy`, `FailureKind`, `FailureClassifier`,
 `DefaultFailureClassifier`, `RetryableFailure`, `DomainFailureRenderer`, `MissingKeyException`.
@@ -103,8 +103,14 @@ make release-check
   **and** the `FailureClassifier` returns `FailureKind::Domain`. The cached
   outcome is an ordinary `IdempotencyResponse` snapshot — no storage schema
   change, no new `IdempotencyRecord` field, so no backend is affected. Everything
-  else (`\Error`, `RetryableFailure`, `Bug` overrides, a renderer returning
+  else (an undeclared class, `RetryableFailure`, `Bug`, a renderer returning
   `null`) releases the claim and rethrows.
+- **`DefaultFailureClassifier` never infers `Domain`** (1.0). It used to call
+  every `\Exception` one, so a lost database connection was rendered and
+  replayed for the whole TTL. Only declared classes count, and
+  `RetryableFailure` is checked before them: after the change that is the
+  marker's only effect — it singles out the transient members of a declared
+  family. Checked after, it would do nothing.
 - **A claim must never outlive a request that failed.** Only what the handler
   throws is classified; a storage failure is never mistaken for a domain outcome,
   and any failure inside the caching path of a thrown failure (classifier,
@@ -134,8 +140,6 @@ make release-check
   is deliberate — a prefix would push a 250-char client key past the 255-char
   limit and reject a request that used to work. Do not "improve" it into a
   readable prefix without solving that.
-  `ScopedIdempotencyKeyExtractor` still does the same at the extractor level and
-  is kept for compatibility; do not route new work through it.
 - `IdempotencyScope::of()` collapses a name longer than 1024 characters to its
   hash instead of throwing. Every resolver that builds a name out of request
   data must use it — the constructor throwing on *length* there would be a
@@ -150,7 +154,7 @@ make release-check
   `caller:identity:<id>` against `caller:anonymous:<name>`. Dropping the tag puts
   an authenticated caller identified as `anonymous` into the shared anonymous
   namespace.
-- The 400-on-malformed-key guard wraps ONLY `keyExtractor->extract()`. The scope
+- The guard that answers 400 for a malformed or missing key wraps ONLY `keyExtractor->extract()`. The scope
   resolver runs outside it: its failures come from what the application put in a
   request attribute, and reporting a deployment error as a bad request would
   hide it.
@@ -161,8 +165,14 @@ make release-check
   `replayResponse()` by construction — the replay only knows what was captured.
 - `PayloadIdempotencyKeyExtractor` throws `MissingKeyException` from `extract()`,
   which runs *before* the claim — there is nothing to release and the classifier
-  never sees it. It is a `RuntimeException`, so the 400 guard (which catches only
-  `InvalidArgumentException`) does not swallow it. Keep both facts that way.
+  never sees it. The middleware answers 400 with the same body as the `Reject`
+  policy; before 1.0 it propagated, so a client that left a field out got a 500.
+  The same class thrown by the *handler* is a failure like any other.
+- `IdempotencyRecord::create()` rejects a TTL below one second and
+  `IdempotencyFingerprint` an empty hash; `restore()` checks nothing, because a
+  storage has to be able to rebuild a record that already expired. A storage
+  that builds a fingerprint from a row must turn the exception into its own
+  "corrupted row" error.
 - Idempotency applies only to the configured `methods` (default POST/PUT/PATCH,
   normalized to upper-case); other methods pass through before any key/claim work.
   Configurable via the `methods` constructor arg / `methods` param.

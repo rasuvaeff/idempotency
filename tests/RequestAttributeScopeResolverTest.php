@@ -23,7 +23,7 @@ final class RequestAttributeScopeResolverTest
 {
     public function implementsResolver(): void
     {
-        Assert::instanceOf(new RequestAttributeScopeResolver(), IdempotencyScopeResolver::class);
+        Assert::instanceOf(new RequestAttributeScopeResolver(attribute: 'user'), IdempotencyScopeResolver::class);
     }
 
     public function readsTheConfiguredAttribute(): void
@@ -38,14 +38,14 @@ final class RequestAttributeScopeResolverTest
     public function fallsBackToAnonymousWhenTheAttributeIsAbsent(): void
     {
         Assert::same(
-            (new RequestAttributeScopeResolver())->resolve(new FakeRequest())->name,
+            (new RequestAttributeScopeResolver(attribute: 'user'))->resolve(new FakeRequest())->name,
             'caller:anonymous:anonymous',
         );
     }
 
     public function anonymousNameIsConfigurable(): void
     {
-        $resolver = new RequestAttributeScopeResolver(anonymous: 'guest');
+        $resolver = new RequestAttributeScopeResolver(attribute: 'user', anonymous: 'guest');
 
         Assert::same($resolver->resolve(new FakeRequest())->name, 'caller:anonymous:guest');
     }
@@ -56,7 +56,7 @@ final class RequestAttributeScopeResolverTest
     #[DataProvider('identityProvider')]
     public function acceptsScalarAndStringableIdentities(mixed $value, string $expected): void
     {
-        $resolver = new RequestAttributeScopeResolver();
+        $resolver = new RequestAttributeScopeResolver(attribute: 'user');
 
         Assert::same($resolver->resolve(new FakeRequest(attributes: ['user' => $value]))->name, $expected);
     }
@@ -75,6 +75,7 @@ final class RequestAttributeScopeResolverTest
     public function mapsAnObjectThroughTheIdentityClosure(): void
     {
         $resolver = new RequestAttributeScopeResolver(
+            attribute: 'user',
             identity: static fn(mixed $user): ?string => $user instanceof \stdClass && isset($user->id)
                 ? (string) $user->id
                 : null,
@@ -89,7 +90,7 @@ final class RequestAttributeScopeResolverTest
     public function rejectsAnIdentityItCannotStringify(): void
     {
         try {
-            (new RequestAttributeScopeResolver())->resolve(new FakeRequest(attributes: ['user' => new \stdClass()]));
+            (new RequestAttributeScopeResolver(attribute: 'user'))->resolve(new FakeRequest(attributes: ['user' => new \stdClass()]));
             Assert::fail('Expected \InvalidArgumentException');
         } catch (\InvalidArgumentException $e) {
             Assert::string($e->getMessage())->contains('must hold a string');
@@ -109,7 +110,7 @@ final class RequestAttributeScopeResolverTest
     public function rejectsAnEmptyAnonymousName(): void
     {
         try {
-            new RequestAttributeScopeResolver(anonymous: '');
+            new RequestAttributeScopeResolver(attribute: 'user', anonymous: '');
             Assert::fail('Expected \InvalidArgumentException');
         } catch (\InvalidArgumentException) {
             Assert::true(actual: true);
@@ -126,7 +127,7 @@ final class RequestAttributeScopeResolverTest
         Classify::cover($left === $right, 'same caller', 5.0);
         Classify::cover($left !== $right, 'distinct callers', 40.0);
 
-        $resolver = new RequestAttributeScopeResolver();
+        $resolver = new RequestAttributeScopeResolver(attribute: 'user');
         $clientKey = new IdempotencyKey($key);
 
         $leftKey = $resolver->resolve(new FakeRequest(attributes: ['user' => $left]))->apply($clientKey);
@@ -166,7 +167,7 @@ final class RequestAttributeScopeResolverTest
      */
     public function anAuthenticatedCallerNeverLandsInTheAnonymousNamespace(): void
     {
-        $resolver = new RequestAttributeScopeResolver();
+        $resolver = new RequestAttributeScopeResolver(attribute: 'user');
 
         $absent = $resolver->resolve(new FakeRequest());
         $named = $resolver->resolve(new FakeRequest(attributes: ['user' => 'anonymous']));
@@ -181,7 +182,7 @@ final class RequestAttributeScopeResolverTest
      */
     public function aCallerNamedLikeTheConfiguredAnonymousStaysSeparate(): void
     {
-        $resolver = new RequestAttributeScopeResolver(anonymous: 'guest');
+        $resolver = new RequestAttributeScopeResolver(attribute: 'user', anonymous: 'guest');
         $key = new IdempotencyKey('order-123');
 
         $absent = $resolver->resolve(new FakeRequest())->apply($key);
@@ -196,7 +197,7 @@ final class RequestAttributeScopeResolverTest
      */
     public function isNamespacedAgainstOtherScopeDimensions(): void
     {
-        $caller = (new RequestAttributeScopeResolver())->resolve(new FakeRequest(attributes: ['user' => 'alice']));
+        $caller = (new RequestAttributeScopeResolver(attribute: 'user'))->resolve(new FakeRequest(attributes: ['user' => 'alice']));
 
         Assert::false($caller->equals(new IdempotencyScope('alice')));
     }

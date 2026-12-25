@@ -84,7 +84,8 @@ final readonly class IdempotencyMiddleware implements MiddlewareInterface
      * @param list<string> $methods HTTP methods idempotency applies to; others pass through untouched
      * @param DomainFailureRenderer|null $domainFailureRenderer renders domain failures so they can be cached;
      *                                                          `null` keeps every thrown failure retryable
-     * @param FailureClassifier|null $failureClassifier defaults to {@see DefaultFailureClassifier}
+     * @param FailureClassifier|null $failureClassifier defaults to {@see DefaultFailureClassifier} with no
+     *                                                  classes declared, which calls no failure a domain one
      * @param list<string> $additionalExcludedResponseHeaders further response headers never captured nor
      *                                                        replayed; they are *added* to the built-in
      *                                                        list, which cannot be switched off — hiding
@@ -167,17 +168,18 @@ final readonly class IdempotencyMiddleware implements MiddlewareInterface
 
         // The key comes straight off an untrusted request, so a value that
         // IdempotencyKey rejects is a client error, not a server fault.
-        // MissingKeyException is a RuntimeException and keeps propagating: a
-        // `required: true` extractor raising it is a deliberate contract.
+        // So is a key the extractor requires and the request does not carry.
         try {
             $key = $this->keyExtractor->extract($request);
+        } catch (MissingKeyException) {
+            return $this->missingKeyResponse();
         } catch (\InvalidArgumentException) {
             return $this->malformedKeyResponse();
         }
 
         if (!$key instanceof IdempotencyKey) {
             return match ($this->policy) {
-                IdempotencyPolicy::Reject => $this->responseFactory->createResponse(400),
+                IdempotencyPolicy::Reject => $this->missingKeyResponse(),
                 IdempotencyPolicy::PassThrough => $handler->handle($request),
             };
         }
@@ -466,6 +468,14 @@ final readonly class IdempotencyMiddleware implements MiddlewareInterface
         return $this->jsonErrorResponse(
             statusCode: 422,
             body: '{"error":"Unprocessable Content","message":"Idempotency key already used with different payload"}',
+        );
+    }
+
+    private function missingKeyResponse(): ResponseInterface
+    {
+        return $this->jsonErrorResponse(
+            statusCode: 400,
+            body: '{"error":"Bad Request","message":"Idempotency key is required"}',
         );
     }
 

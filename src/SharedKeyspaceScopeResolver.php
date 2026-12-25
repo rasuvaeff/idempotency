@@ -7,8 +7,7 @@ namespace Rasuvaeff\Idempotency;
 use Psr\Http\Message\ServerRequestInterface;
 
 /**
- * Puts every caller in one keyspace: the pre-2.0 behaviour, kept as an explicit
- * opt-out rather than a default.
+ * Puts every caller in one keyspace: an explicit opt-out rather than a default.
  *
  * Safe only when a single principal can reach the middleware — a single-tenant
  * deployment, an internal service with one trusted client, or an endpoint whose

@@ -16,6 +16,13 @@ use Testo\Test;
 #[Covers(IdempotencyFingerprint::class)]
 final class IdempotencyFingerprintTest
 {
+    public function rejectsAnEmptyHash(): void
+    {
+        \Testo\Expect::exception(\InvalidArgumentException::class)->withMessage('Fingerprint hash must not be empty');
+
+        new IdempotencyFingerprint('');
+    }
+
     public function createsFromRequest(): void
     {
         $request = new FakeRequest(

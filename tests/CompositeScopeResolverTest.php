@@ -28,7 +28,7 @@ final class CompositeScopeResolverTest
     public function joinsEveryDimension(): void
     {
         $resolver = new CompositeScopeResolver(
-            new RequestAttributeScopeResolver(),
+            new RequestAttributeScopeResolver(attribute: 'user'),
             new RequestTargetScopeResolver(),
         );
 

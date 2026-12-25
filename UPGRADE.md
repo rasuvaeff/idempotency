@@ -1,5 +1,34 @@
 # Upgrade guide
 
+## 0.1 → 1.0
+
+**Check this first if you pass a `DomainFailureRenderer`.** The default
+classifier no longer calls every `\Exception` a domain failure. Until you
+declare the classes, nothing is cached and a retry runs the handler again —
+without an error telling you so:
+
+```php
+failureClassifier: new DefaultFailureClassifier([
+    PaymentDeclined::class => FailureKind::Domain,
+]),
+```
+
+`[\Exception::class => FailureKind::Domain]` restores the old rule, lost
+connections included.
+
+| Before | After |
+|---|---|
+| `RetryableFailure` was checked after the classes given to `DefaultFailureClassifier` | It is checked first: a marked exception is always retryable |
+| `new DefaultFailureClassifier(overrides: …)` | The parameter is `kinds:` |
+| A key required by the extractor and missing from the request: `MissingKeyException` out of the middleware | 400 with a JSON body. An error handler that mapped the exception is no longer reached |
+| `IdempotencyPolicy::Reject` answered 400 with an empty body | The same status with the JSON body the other errors have |
+| `ScopedIdempotencyKeyExtractor` | Removed. Pass its scope resolver to the middleware (`scopeResolver`, combined with yours through `CompositeScopeResolver`). The storage keys change, so records stored under the old ones are not replayed: a retry that spans the deployment runs the handler again |
+| `new RequestAttributeScopeResolver()` read the attribute `user` | Name it: `new RequestAttributeScopeResolver(attribute: 'user')`. The constant `DEFAULT_ATTRIBUTE` is gone |
+| `new IdempotencyFingerprint('')`, `IdempotencyRecord::create(ttlSeconds: 0)` | `InvalidArgumentException` |
+
+The storage interface, the storage key and the fingerprint are unchanged:
+records written by 0.1 are replayed by 1.0.
+
 ## From `rasuvaeff/yii3-idempotency` 2.3.3 to `rasuvaeff/idempotency`
 
 The middleware moved to a package of its own; `rasuvaeff/yii3-idempotency` 3.0 keeps the Yii3 configuration and requires this package.

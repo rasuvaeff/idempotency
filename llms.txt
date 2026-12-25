@@ -18,7 +18,7 @@ composer require rasuvaeff/idempotency
 - Thrown failures: cached ONLY when a `DomainFailureRenderer` is configured AND the `FailureClassifier` returns `FailureKind::Domain`; otherwise the claim is released and the throwable is rethrown
 - Returning a 4xx response and throwing a domain exception are different paths — only the throwing path is classified
 - Caller scoping is MANDATORY: `scopeResolver` is a required constructor argument. Every key is namespaced before it reaches storage — `sha256(scope . "\0" . key)`, a fixed 64 chars. Without it one client can replay another client's cached response, and the replay path never enters the handler (so never its authorization checks)
-- Malformed key from the request => 400, not an unhandled exception. `MissingKeyException` still propagates
+- Malformed key from the request => 400, not an unhandled exception. So is a key the extractor requires and the request does not carry (`MissingKeyException` is caught around `extract()` only)
 - `Set-Cookie`, `Date` and hop-by-hop response headers are never captured nor replayed
 - Idempotency applies only to configured `methods` (default POST/PUT/PATCH, case-insensitive); other methods pass through untouched
 - Policy: `PassThrough` (skip without key) or `Reject` (400 without key)
@@ -135,7 +135,8 @@ $middleware = new IdempotencyMiddleware(
     ttlSeconds: 3600,
     methods: ['POST', 'PUT', 'PATCH'],
     domainFailureRenderer: null,  // DomainFailureRenderer|null — null keeps every throwable retryable
-    failureClassifier: null,      // FailureClassifier|null — defaults to DefaultFailureClassifier
+    failureClassifier: null,      // FailureClassifier|null — defaults to DefaultFailureClassifier with nothing declared,
+                                  // i.e. a renderer alone caches nothing
     additionalExcludedResponseHeaders: [], // list<string> — ADDED to the built-in deny-list
                                            // (set-cookie, date, hop-by-hop); it cannot be switched off
     cacheableRedirectStatuses: [],         // list<int> — 3xx statuses cached like a success
@@ -154,10 +155,10 @@ $extractor = new PayloadIdempotencyKeyExtractor('id', required: false);   // nul
 $extractor->extract($request); // reads getParsedBody() by dot path; string|int values only
 ```
 
-Unresolvable + `required: true` => `MissingKeyException` (thrown before any claim is taken).
+Unresolvable + `required: true` => `MissingKeyException` (before any claim is taken); the middleware answers 400.
 Segments are literal — a payload key containing a dot is not addressable.
 
-### IdempotencyScope / IdempotencyScopeResolver / ScopedIdempotencyKeyExtractor
+### IdempotencyScope / IdempotencyScopeResolver
 
 ```php
 interface IdempotencyScopeResolver {
@@ -171,10 +172,7 @@ $scope->equals($other);                    // bool
 IdempotencyScope::of($name);               // like the constructor, but collapses a name > 1024 chars to its hash
                                            // control characters are still rejected at any length
 
-$extractor = new ScopedIdempotencyKeyExtractor(  // kept for compatibility; scope the middleware instead
-    extractor: new HeaderIdempotencyKeyExtractor(),
-    scopeResolver: new RequestTargetScopeResolver(), // scope name = "POST /api/orders" (query excluded)
-);
+new RequestTargetScopeResolver();          // scope name = "POST /api/orders" (query excluded)
 ```
 
 ### RequestAttributeScopeResolver / SharedKeyspaceScopeResolver / CompositeScopeResolver
@@ -182,13 +180,13 @@ $extractor = new ScopedIdempotencyKeyExtractor(  // kept for compatibility; scop
 ```php
 // recommended: namespace the key by the authenticated principal
 new RequestAttributeScopeResolver(
-    attribute: 'user',        // request attribute holding the principal; default 'user'
+    attribute: 'user',        // REQUIRED: request attribute holding the principal
     anonymous: 'anonymous',   // scope for requests carrying no principal
     identity: null,           // Closure(mixed): string|int|Stringable|null — for a user object
 );                            // scope name = "caller:identity:<id>", or "caller:anonymous:<name>"
                               // when the attribute is absent or empty — the two never collide
 
-// documented opt-out: every caller in one keyspace (pre-2.0 behaviour)
+// documented opt-out: every caller in one keyspace
 new SharedKeyspaceScopeResolver();  // scope name = "shared"
 
 // stack dimensions: caller + endpoint
@@ -212,13 +210,13 @@ interface FailureClassifier {
     public function classify(\Throwable $failure): FailureKind;
 }
 
-interface RetryableFailure extends \Throwable {}  // marker => Infrastructure
+interface RetryableFailure extends \Throwable {}  // marker => Infrastructure, wins over a declared parent class
 
-$classifier = new DefaultFailureClassifier([MyBugException::class => FailureKind::Bug]);
+$classifier = new DefaultFailureClassifier([PaymentDeclined::class => FailureKind::Domain]);
 ```
 
-Order: overrides (`instanceof`, declaration order) → `RetryableFailure` = Infrastructure →
-any `\Exception` = Domain → everything else (`\Error`) = Infrastructure. `Bug` is never inferred.
+Order: `RetryableFailure` = Infrastructure → declared classes (`instanceof`, declaration order) →
+everything else = Infrastructure. `Domain` and `Bug` are never inferred: declare every class whose outcome may be cached.
 Only `Domain` is cached; `Infrastructure` and `Bug` release the claim and rethrow.
 
 ### DomainFailureRenderer
@@ -243,10 +241,11 @@ $record->isExpired($clock); // bool
 ## Storages and framework wiring
 
 - `rasuvaeff/idempotency-redis` — `RedisIdempotencyStorage` (ext-redis or predis).
+- `rasuvaeff/idempotency-pdo` — `PdoIdempotencyStorage` over plain PDO (MySQL, MariaDB, PostgreSQL, SQLite).
 - `rasuvaeff/yii3-idempotency-db` — `DbIdempotencyStorage` over `yiisoft/db`, with migrations.
 - `rasuvaeff/yii3-idempotency` — Yii3 config-plugin wiring (DI + `params` key
   `rasuvaeff/yii3-idempotency`); the container refuses to build the middleware until
   `callerAttribute` is set.
 
 This package has no configuration files: construct `IdempotencyMiddleware` yourself.
-`DomainFailureRenderer` is optional — passing one is what enables domain-failure caching.
+`DomainFailureRenderer` is optional — passing one together with declared `Domain` classes is what enables domain-failure caching.
