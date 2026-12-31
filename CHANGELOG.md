@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.2 — 2026-12-31
+
+- **Fixed:** two different results under one key. When a claim was taken over and the first `store()` of the late request threw, the refusal of the second try was ignored and the client got a result that no retry would repeat. The middleware now reads the record under the key and answers 409 unless it is the response of this request (#8).
+
 ## 1.0.1 — 2026-12-31
 
 - Fix: a `release()` that throws no longer replaces the handler's non-2xx response with the storage error. The response is returned and the key stays claimed until the storage's claim deadline, as it already did when the handler threw (#5).
