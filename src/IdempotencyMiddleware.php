@@ -237,7 +237,7 @@ final readonly class IdempotencyMiddleware implements MiddlewareInterface
             || \in_array($status, $this->cacheableRedirectStatuses, strict: true);
 
         if (!$isCacheable) {
-            $this->storage->release($claim);
+            $this->releaseQuietly($claim);
 
             return $response;
         }
@@ -340,11 +340,12 @@ final readonly class IdempotencyMiddleware implements MiddlewareInterface
     }
 
     /**
-     * Releases a claim on a path that is already unwinding a failure.
+     * Releases a claim whose request already has its outcome: a throwable on
+     * its way out, or a response that is not cached.
      *
-     * A cleanup that fails must not replace the throwable the caller needs to
-     * see: the claim is stuck either way until its TTL expires, and swapping in
-     * a storage error would only hide why the request failed.
+     * A cleanup that fails must not replace that outcome: the claim is stuck
+     * either way until its TTL expires, and swapping in a storage error would
+     * only hide what the handler answered.
      */
     private function releaseQuietly(IdempotencyClaim $claim): void
     {

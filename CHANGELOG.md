@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fix: a `release()` that throws no longer replaces the handler's non-2xx response with the storage error. The response is returned and the key stays claimed until the storage's claim deadline, as it already did when the handler threw (#5).
+
 ## 1.0.0 — 2026-12-25
 
 The public API is stable from here on. See UPGRADE.md: the first item changes behaviour without an error.

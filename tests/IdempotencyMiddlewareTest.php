@@ -1618,6 +1618,32 @@ final class IdempotencyMiddlewareTest
         }
     }
 
+    #[DataProvider('uncachedStatusesProvider')]
+    public function failingReleaseDoesNotReplaceAnUncachedResponse(int $status): void
+    {
+        $storage = Understudy::delegate(IdempotencyStorage::class, new InMemoryIdempotencyStorage($this->clock));
+        when(fn() => $storage->release(Arg::any()))->throws(new \RuntimeException('release is down'));
+        $middleware = new IdempotencyMiddleware(
+            keyExtractor: $this->extractor,
+            storage: $storage,
+            responseFactory: new FakeResponseFactory(),
+            clock: $this->clock,
+            scopeResolver: new SharedKeyspaceScopeResolver(),
+        );
+
+        $response = $middleware->process($this->keyedRequest(), new FakeHandler(responseStatus: $status));
+
+        Assert::same($response->getStatusCode(), $status);
+    }
+
+    /** @return iterable<string, array{int}> */
+    public static function uncachedStatusesProvider(): iterable
+    {
+        yield 'redirect' => [303];
+        yield 'client error' => [422];
+        yield 'server error' => [503];
+    }
+
     public function cachedDomainFailureStillDetectsAPayloadMismatch(): void
     {
         $middleware = $this->middlewareWith(renderer: new FakeDomainFailureRenderer());
