@@ -137,9 +137,10 @@ make release-check
   from the first `store()` means the claim outlived its deadline and was taken
   over; the record under the key is the other request's, and handing out this
   one's response would give two results for one key. A `false` on the *second*
-  try (after the first threw) is deliberately not trusted: a write that landed
-  before the failure reads the same as a key held by another record. The same
-  rule covers a cached domain failure.
+  try (after the first threw) says nothing by itself: a write that landed before
+  the failure is refused in the same way as one that meets another record. So
+  the record under the key is read, and only this request's own response counts
+  as stored (#8). The same rule covers a cached domain failure.
 - Scoping lives in the middleware: `process()` applies
   `$scopeResolver->resolve($request)->apply($key)` before touching storage, so
   the storage key is `sha256(scope . "\0" . key)`. Hashing rather than prefixing

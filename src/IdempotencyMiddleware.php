@@ -286,11 +286,10 @@ final readonly class IdempotencyMiddleware implements MiddlewareInterface
      * worker leaves — and a storage that stays down shows on the next
      * request's `load()` or `claim()`.
      *
-     * False only when the storage refused the write on the first try: the
-     * claim outlived its deadline and somebody else owns the key now. A
-     * refusal on the second try is not trusted — the first one threw, and a
-     * write that landed before the failure reads exactly like a key held by
-     * another record.
+     * False when somebody else owns the key: the claim outlived its deadline.
+     * A refusal on the first try says so. On the second one it does not — the
+     * first try threw, and a write that landed before the failure is refused
+     * in the same way — so the record under the key decides.
      */
     private function storeOrKeepTheClaim(IdempotencyClaim $claim, IdempotencyRecord $record): bool
     {
@@ -298,13 +297,40 @@ final readonly class IdempotencyMiddleware implements MiddlewareInterface
             return $this->storage->store($claim, $record);
         } catch (\Throwable) {
             try {
-                $this->storage->store($claim, $record);
+                return $this->storage->store($claim, $record) || $this->isStored($record);
             } catch (\Throwable) {
                 // deliberately swallowed — see above
             }
         }
 
         return true;
+    }
+
+    /**
+     * Whether the key replays this very response. No record at all means a
+     * claim of another request: had the first write landed, it would be there.
+     */
+    private function isStored(IdempotencyRecord $record): bool
+    {
+        $stored = $this->storage->load($record->key)?->response;
+
+        // headers of a restored record may come in another order
+        return $stored instanceof IdempotencyResponse
+            && $stored->statusCode === $record->response->statusCode
+            && $stored->body === $record->response->body
+            && $this->sorted($stored->headers) === $this->sorted($record->response->headers);
+    }
+
+    /**
+     * @param array<string, list<string>> $headers
+     *
+     * @return array<string, list<string>>
+     */
+    private function sorted(array $headers): array
+    {
+        ksort($headers);
+
+        return $headers;
     }
 
     /**

@@ -23,6 +23,7 @@ use Rasuvaeff\Idempotency\IdempotencyKey;
 use Rasuvaeff\Idempotency\IdempotencyMiddleware;
 use Rasuvaeff\Idempotency\IdempotencyPolicy;
 use Rasuvaeff\Idempotency\IdempotencyRecord;
+use Rasuvaeff\Idempotency\IdempotencyResponse;
 use Rasuvaeff\Idempotency\IdempotencyStorage;
 use Rasuvaeff\Idempotency\InMemoryIdempotencyStorage;
 use Rasuvaeff\Idempotency\MissingKeyException;
@@ -1576,21 +1577,64 @@ final class IdempotencyMiddlewareTest
         verify(fn() => $storage->release(Arg::any()), never: true);
     }
 
-    public function aRefusalOnTheSecondTryIsReadAsTheFirstWriteHavingLanded(): void
+    /**
+     * @param \Closure(IdempotencyRecord): ?IdempotencyResponse $stored what the key holds after the refusal
+     */
+    #[DataProvider('refusedRetryProvider')]
+    public function aRefusalOnTheSecondTryIsJudgedByTheRecordUnderTheKey(\Closure $stored, int $status): void
     {
-        // the first try threw after the write went through: the retry finds
-        // a record under the key and is refused, yet that record is this
-        // request's own
+        // the first try threw, before the write or after it: a refusal of the
+        // second one reads the same in both cases
         $storage = Understudy::delegate(IdempotencyStorage::class, new InMemoryIdempotencyStorage($this->clock));
+        $record = null;
         when(fn() => $storage->store(Arg::any(), Arg::any()))
-            ->throws(new \RuntimeException('connection lost'))
+            ->answers(static function (Invocation $call) use (&$record): never {
+                $record = $call->args[1];
+
+                throw new \RuntimeException('connection lost');
+            })
             ->then()->returns(false);
+        when(fn() => $storage->load(Arg::any()))->answers(function () use (&$record, $stored): ?IdempotencyRecord {
+            $response = $record instanceof IdempotencyRecord ? $stored($record) : null;
+
+            return $response === null ? null : IdempotencyRecord::create(
+                key: $record->key,
+                fingerprint: $record->fingerprint,
+                response: $response,
+                clock: $this->clock,
+                ttlSeconds: 60,
+            );
+        });
 
         $response = $this->middlewareOver($storage)->process($this->keyedRequest(), new FakeHandler());
 
-        Assert::same($response->getStatusCode(), 200);
-        Assert::same($response->getHeaderLine('Idempotency-Replay'), 'false');
+        Assert::same($response->getStatusCode(), $status);
         verify(fn() => $storage->store(Arg::any(), Arg::any()), times: 2);
+    }
+
+    public static function refusedRetryProvider(): iterable
+    {
+        $with = static fn(?int $status = null, ?array $headers = null, ?string $body = null): \Closure
+            => static fn(IdempotencyRecord $record): IdempotencyResponse => new IdempotencyResponse(
+                statusCode: $status ?? $record->response->statusCode,
+                headers: $headers ?? $record->response->headers,
+                body: $body ?? $record->response->body,
+            );
+
+        yield 'its own record' => [$with(), 200];
+        yield 'its own record, headers in another order' => [
+            static fn(IdempotencyRecord $record): IdempotencyResponse => new IdempotencyResponse(
+                statusCode: $record->response->statusCode,
+                headers: array_reverse($record->response->headers, preserve_keys: true),
+                body: $record->response->body,
+            ),
+            200,
+        ];
+        yield 'another body' => [$with(body: 'result of another request'), 409];
+        yield 'another status' => [$with(status: 201), 409];
+        yield 'other headers' => [$with(headers: ['X-Other' => ['1']]), 409];
+        yield 'a claim of another request' => [static fn(): ?IdempotencyResponse => null, 409];
+        yield 'the key cannot be read' => [static fn(): never => throw new \RuntimeException('connection lost'), 200];
     }
 
     public function failingReleaseDoesNotReplaceTheHandlerFailure(): void
