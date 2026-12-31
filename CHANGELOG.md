@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.1 — 2026-12-31
 
 - Fix: a `release()` that throws no longer replaces the handler's non-2xx response with the storage error. The response is returned and the key stays claimed until the storage's claim deadline, as it already did when the handler threw (#5).
 
